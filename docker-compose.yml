@@ -1,0 +1,114 @@
+# 现代 SaaS 用户账户门户 - 生产级容器编排（PostgreSQL 19 + Redis 7 + Next.js Standalone）
+services:
+  db:
+    image: postgres:19-alpine
+    container_name: account-portal-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-portal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-portal_secret_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-account_portal}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PG 18/19+ 官方容器镜像将数据目录按主版本组织于 /var/lib/postgresql/<major>/docker，须直接挂载 /var/lib/postgresql
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-portal} -d ${POSTGRES_DB:-account_portal}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: account-portal-redis
+    restart: unless-stopped
+    # 开启 AOF 持久化与 256MB LRU 淘汰策略，兼顾资料缓存与登录限流计数
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-账户门户}
+        NEXT_PUBLIC_APP_NAME_EN: ${NEXT_PUBLIC_APP_NAME_EN:-Account Portal}
+        NEXT_PUBLIC_APP_CODE: ${NEXT_PUBLIC_APP_CODE:-ACCOUNT PORTAL}
+        NEXT_PUBLIC_APP_TAGLINE: ${NEXT_PUBLIC_APP_TAGLINE:-高并发企业级账户基础设施与个人工作空间}
+        NEXT_PUBLIC_APP_TAGLINE_EN: ${NEXT_PUBLIC_APP_TAGLINE_EN:-High-concurrency enterprise account foundation & personal workspace}
+        NEXT_PUBLIC_LOCALE_COOKIE_NAME: ${NEXT_PUBLIC_LOCALE_COOKIE_NAME:-portal_locale}
+        NEXT_PUBLIC_APP_DEMO_MODE: ${NEXT_PUBLIC_APP_DEMO_MODE:-false}
+    container_name: account-portal-app
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      # 多项目白标、国际化与命名空间隔离
+      NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-账户门户}
+      NEXT_PUBLIC_APP_NAME_EN: ${NEXT_PUBLIC_APP_NAME_EN:-Account Portal}
+      NEXT_PUBLIC_APP_CODE: ${NEXT_PUBLIC_APP_CODE:-ACCOUNT PORTAL}
+      NEXT_PUBLIC_APP_TAGLINE: ${NEXT_PUBLIC_APP_TAGLINE:-高并发企业级账户基础设施与个人工作空间}
+      NEXT_PUBLIC_APP_TAGLINE_EN: ${NEXT_PUBLIC_APP_TAGLINE_EN:-High-concurrency enterprise account foundation & personal workspace}
+      NEXT_PUBLIC_LOCALE_COOKIE_NAME: ${NEXT_PUBLIC_LOCALE_COOKIE_NAME:-portal_locale}
+      SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-portal_session}
+      CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-acct}
+      # 数据库与缓存连接（接入 PgBouncer 事务池时将 DB_PREPARE 设为 false）
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
+      DB_PREPARE: ${DB_PREPARE:-true}
+      REDIS_URL: redis://redis:6379
+      # 安全、限流与代理配置
+      JWT_SECRET: ${JWT_SECRET:-replace-with-at-least-32-chars-production-secret}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      ARGON2_MAX_CONCURRENCY: ${ARGON2_MAX_CONCURRENCY:-16}
+      # 数据生命周期治理
+      SESSION_RETENTION_DAYS: ${SESSION_RETENTION_DAYS:-30}
+      AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-180}
+      # 演示开关与 SMTP 邮件服务
+      APP_DEMO_MODE: ${APP_DEMO_MODE:-false}
+      NEXT_PUBLIC_APP_DEMO_MODE: ${NEXT_PUBLIC_APP_DEMO_MODE:-false}
+      SMTP_SERVER: ${SMTP_SERVER:-smtp.example.com}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-noreply@example.com}
+      SMTP_PASS: ${SMTP_PASS:-replace-with-smtp-auth-code}
+      SMTP_RECEIVER: ${SMTP_RECEIVER:-}
+      EXTRA_ALLOWED_EMAIL_DOMAINS: ${EXTRA_ALLOWED_EMAIL_DOMAINS:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  pg_data:
+  redis_data:

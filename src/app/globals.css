@@ -1,0 +1,150 @@
+@import "tailwindcss";
+
+/* 启用基于 class 的深色模式切换（配合 next-themes） */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* 瑞士极简锐利风设计令牌：浅色模式（默认） */
+:root {
+  --canvas: #fafafa;
+  --surface: #ffffff;
+  --surface-subtle: #f4f4f5;
+  --ink: #09090b;
+  --ink-secondary: #52525b;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+
+  /* 品牌点缀：瑞士翡翠绿（文字按钮使用深阶确保 WCAG AA+ 对比度） */
+  --accent: #059669;
+  --accent-solid: #047857;
+  --accent-solid-hover: #065f46;
+  --accent-solid-fg: #ffffff;
+  --accent-text: #047857;
+  --accent-soft: rgba(5, 150, 105, 0.08);
+  --accent-border: rgba(5, 150, 105, 0.28);
+
+  /* 主按钮高对比炭黑 */
+  --primary-bg: #09090b;
+  --primary-hover: #27272a;
+  --primary-fg: #fafafa;
+
+  /* 信号红错误态 */
+  --danger: #dc2626;
+  --danger-text: #b91c1c;
+  --danger-soft: rgba(220, 38, 38, 0.06);
+  --danger-border: rgba(220, 38, 38, 0.28);
+
+  /* 极淡 1px 瑞士坐标网格线 */
+  --grid-line: rgba(9, 9, 11, 0.045);
+}
+
+/* 瑞士极简锐利风设计令牌：深色模式 */
+.dark {
+  --canvas: #09090b;
+  --surface: #121215;
+  --surface-subtle: #18181b;
+  --ink: #fafafa;
+  --ink-secondary: #a1a1aa;
+  --border: #27272a;
+  --border-strong: #3f3f46;
+
+  --accent: #10b981;
+  --accent-solid: #10b981;
+  --accent-solid-hover: #34d399;
+  --accent-solid-fg: #042f2e;
+  --accent-text: #34d399;
+  --accent-soft: rgba(16, 185, 129, 0.14);
+  --accent-border: rgba(16, 185, 129, 0.34);
+
+  --primary-bg: #fafafa;
+  --primary-hover: #e4e4e7;
+  --primary-fg: #09090b;
+
+  --danger: #dc2626;
+  --danger-text: #fca5a5;
+  --danger-soft: rgba(220, 38, 38, 0.14);
+  --danger-border: rgba(239, 68, 68, 0.38);
+
+  --grid-line: rgba(250, 250, 250, 0.04);
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-ink: var(--ink);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-hairline: var(--border);
+  --color-hairline-strong: var(--border-strong);
+
+  --color-accent: var(--accent);
+  --color-accent-solid: var(--accent-solid);
+  --color-accent-solid-hover: var(--accent-solid-hover);
+  --color-accent-solid-fg: var(--accent-solid-fg);
+  --color-accent-text: var(--accent-text);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-border: var(--accent-border);
+
+  --color-primary-bg: var(--primary-bg);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-fg: var(--primary-fg);
+
+  --color-danger: var(--danger);
+  --color-danger-text: var(--danger-text);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-border: var(--danger-border);
+
+  --font-sans: var(--font-inter), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: var(--font-jetbrains-mono), "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--canvas);
+    color: var(--ink);
+  }
+
+  body {
+    background-color: var(--canvas);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--ink);
+  }
+}
+
+/* 极淡 1px 瑞士坐标网格背景工具类 */
+.bg-swiss-grid {
+  background-color: var(--canvas);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* 等宽数字对齐工具类（用于 UID、计数、时间戳、百分比） */
+.tabular-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 遵循系统减少动态效果偏好 */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Lint, Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run ESLint
+        run: pnpm lint
+
+      - name: Run TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Build Next.js standalone bundle
+        env:
+          DATABASE_URL: pglite://.data/pglite
+          REDIS_URL: memory
+          JWT_SECRET: ci-build-placeholder-secret-at-least-32-chars-long
+          JWT_EXPIRES_IN: 24h
+          APP_DEMO_MODE: "false"
+          NEXT_PUBLIC_APP_DEMO_MODE: "false"
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: pnpm build

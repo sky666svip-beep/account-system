@@ -1,0 +1,26 @@
+# 依赖与构建缓存
+node_modules
+.next
+out
+build
+coverage
+
+# 本地嵌入式数据库与环境文件
+.data
+.env
+.env.local
+.env.*.local
+
+# 版本控制与日志
+.git
+.gitignore
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# 文档与编排文件
+account-portal-plan.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+README.md

@@ -1,0 +1,28 @@
+# 依赖目录
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js 构建产物
+/.next/
+/out/
+/build/
+
+# 本地嵌入式 PGlite 数据目录
+/.data/
+
+# 环境变量文件（禁止提交含真实密钥的本地配置）
+.env
+.env.local
+.env.*.local
+
+# 测试与类型缓存
+/coverage
+*.tsbuildinfo
+next-env.d.ts
+
+# 系统与日志
+.DS_Store
+*.log
+npm-debug.log*
+pnpm-debug.log*
