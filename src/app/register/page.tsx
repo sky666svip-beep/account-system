@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   ArrowRight,
@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { getLocalizedApiError } from "@/lib/i18n";
 import { registerSchema, sendCodeSchema } from "@/lib/validations/auth";
+import { sanitizeRedirectPath } from "@/lib/validations/redirect";
 import type { ApiResponse, RegisterResult, SendCodeResult } from "@/lib/types";
 import { AuthShell } from "@/components/auth/AuthShell";
 import { PasswordInput } from "@/components/auth/PasswordInput";
@@ -48,10 +49,20 @@ function parseRetryAfterSeconds(response: Response): number | undefined {
   return parsed;
 }
 
-export default function RegisterPage() {
+function RegisterPageContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const toast = useToast();
   const { locale, t } = useLocale();
+
+  const redirectTarget = React.useMemo(
+    () => sanitizeRedirectPath(searchParams.get("next")),
+    [searchParams]
+  );
+  const loginHref =
+    redirectTarget !== "/dashboard"
+      ? `/login?next=${encodeURIComponent(redirectTarget)}`
+      : "/login";
 
   const [values, setValues] = React.useState<RegisterFormValues>({
     email: "",
@@ -256,7 +267,7 @@ export default function RegisterPage() {
       }
 
       toast.success(t.auth.registerSuccessToast);
-      router.push("/dashboard");
+      router.push(redirectTarget);
       router.refresh();
     } catch {
       setFormError(t.common.networkError);
@@ -475,12 +486,38 @@ export default function RegisterPage() {
       <p className="mt-5 text-center text-xs text-ink-secondary">
         {t.auth.hasAccountPrompt}{" "}
         <Link
-          href="/login"
+          href={loginHref}
           className="cursor-pointer rounded-sm font-medium text-accent-text transition-colors duration-150 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
         >
           {t.auth.goToLoginLink}
         </Link>
       </p>
     </AuthShell>
+  );
+}
+
+function RegisterPageFallback() {
+  const { t } = useLocale();
+  return (
+    <AuthShell
+      title={t.auth.registerTitle}
+      subtitle={t.auth.registerSubtitle}
+      maxWidthClass="max-w-[460px]"
+    >
+      <div className="mt-6 space-y-4" aria-hidden="true">
+        <div className="h-10 w-full animate-pulse rounded-md bg-surface-subtle" />
+        <div className="h-10 w-full animate-pulse rounded-md bg-surface-subtle" />
+        <div className="h-10 w-full animate-pulse rounded-md bg-surface-subtle" />
+        <div className="h-11 w-full animate-pulse rounded-md bg-surface-subtle" />
+      </div>
+    </AuthShell>
+  );
+}
+
+export default function RegisterPage() {
+  return (
+    <React.Suspense fallback={<RegisterPageFallback />}>
+      <RegisterPageContent />
+    </React.Suspense>
   );
 }

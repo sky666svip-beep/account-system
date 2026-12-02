@@ -1,6 +1,6 @@
 {
   "name": "account-system",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -14,7 +14,9 @@
     "db:push": "drizzle-kit push",
     "db:seed": "tsx src/server/db/seed.ts",
     "db:cleanup": "tsx src/server/db/cleanup.ts",
-    "db:bench": "tsx src/server/db/bench.ts"
+    "db:bench": "tsx src/server/db/bench.ts",
+    "env:check": "tsx src/server/config/preflight.ts",
+    "project:init": "node scripts/init-project.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

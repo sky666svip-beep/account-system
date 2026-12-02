@@ -82,8 +82,6 @@ flowchart LR
 | `password_hash` | `TEXT` | `NOT NULL` | 存储 Argon2id 编码哈希串 |
 | `display_name` | `VARCHAR(64)` | `NOT NULL` | 账户显示名称 / 姓名 |
 | `avatar_url` | `VARCHAR(512)` | `NULL` | 头像地址（未设置时前端渲染基于姓名首字母的锐利几何头像） |
-| `job_title` | `VARCHAR(64)` | `DEFAULT ''` | 职位 / 角色头衔（用于基本资料展示与编辑） |
-| `department` | `VARCHAR(64)` | `DEFAULT ''` | 所属部门 / 团队名称 |
 | `bio` | `VARCHAR(280)` | `DEFAULT ''` | 个人简介 |
 | `timezone` | `VARCHAR(64)` | `DEFAULT 'Asia/Shanghai'` | 时区偏好设置 |
 | `status` | `VARCHAR(16)` | `NOT NULL DEFAULT 'active'` | 账户状态：`active` / `disabled`（禁用态在登录时直接拦截） |
@@ -144,7 +142,7 @@ flowchart LR
        4. **加入时长 / 时区**：展示注册日期与当前生效时区。
      - **第二层：基本资料查看与编辑面板（分区双栏结构：左侧说明标题 + 右侧表单卡片）**：
        - **只读系统属性**：登录邮箱（带已绑定锁定图标）、用户 UUID（支持一键复制并弹出轻量 Toast 反馈）。
-       - **可编辑业务字段**：显示名称（`display_name`）、职位头衔（`job_title`）、所属部门（`department`）、时区选择（`timezone`）、个人简介（`bio`，带字数统计）。
+       - **可编辑通用字段**：显示名称（`display_name`）、时区选择（`timezone`）、个人简介（`bio`，带字数统计）。
        - **保存反馈**：仅当表单发生变更（`isDirty`）时激活翡翠绿“保存更改”与“重置”按钮，提交成功后即时刷新顶部与侧边栏用户名称并展示成功提示。
 
 ---
@@ -357,7 +355,48 @@ V4 不增加任何多余业务功能，聚焦将工程底座升级至**多项目
 
 ### 12.3 V5 分步实施与验收清单
 
-- [ ] **V5-Task 1（Infra）**：扩展 `PORTAL_BRAND` 双语与语言 Cookie 字段，搭建 `src/lib/i18n/*` 强类型词典与工具函数，升级 `src/lib/utils.ts`，新增 `.github/workflows/ci.yml` 与 `db:bench` 脚本，同步 `.env.example` / Docker / `README.md` / 计划文档。
-- [ ] **V5-Task 2（Backend）**：实现 `src/server/http/locale.ts`、双语 `mailer.ts`、发码接口透传语言、`src/server/db/bench.ts` 索引压测脚本及 V5 单元测试扩充，实跑 `pnpm db:bench -- --rows=10000`。
-- [ ] **V5-Task 3（Frontend）**：实现 `LocaleProvider` 与右上角 `LanguageToggle`，全站页面与组件全面接入双语词典与本地化错误提示。
-- [ ] **V5-Task 4（Verifier）**：完成静态/单测/构建/CI 核查、PostgreSQL 19 `db:bench` 索引实测与零残留核验、Chrome 全站中英文切换与移动端视觉验收。
+- [x] **V5-Task 1（Infra）**：扩展 `PORTAL_BRAND` 双语与语言 Cookie 字段，搭建 `src/lib/i18n/*` 强类型词典与工具函数，升级 `src/lib/utils.ts`，新增 `.github/workflows/ci.yml` 与 `db:bench` 脚本，同步 `.env.example` / Docker / `README.md` / 计划文档。
+- [x] **V5-Task 2（Backend）**：实现 `src/server/http/locale.ts`、双语 `mailer.ts`、发码接口透传语言、`src/server/db/bench.ts` 索引压测脚本及 V5 单元测试扩充，实跑 `pnpm db:bench -- --rows=10000`。
+- [x] **V5-Task 3（Frontend）**：实现 `LocaleProvider` 与右上角 `LanguageToggle`，全站页面与组件全面接入双语词典与本地化错误提示。
+- [x] **V5-Task 4（Verifier）**：完成静态/单测/构建/CI 核查、PostgreSQL 19 `db:bench` 索引实测与零残留核验、Chrome 全站中英文切换与移动端视觉验收。
+
+---
+
+## 13. V6 多项目复用引擎与生产级韧性加固
+
+零多余业务功能，聚焦代码实查暴露的真实生产韧性隐患与多项目一键复用闭环，补齐纵深防御、优雅停机、机器可读 OpenAPI 契约与稳定服务端集成界面。
+
+### 13.1 核心加固维度
+
+1. **生产预检、弱密钥拦截与优雅停机**：
+   - 新增 `src/server/config/preflight.ts`（`pnpm env:check`）：检测 `JWT_SECRET` 长度与占位词、生产环境禁止 `pglite://` 并告警 `REDIS_URL=memory`；`jwt.ts` 生产态拦截模板占位密钥；
+   - 新增 `src/instrumentation.ts`：Next.js Node 运行时注册单次 `SIGTERM` / `SIGINT` 监听，优雅调用 `closeDatabase()` 与 `closeCache()` 排空连接池。
+2. **防内存 OOM、防载荷 DoS 与纵深安全头**：
+   - `next.config.ts` 补充兼容 Next.js 15 与 `next/font` 的 `Content-Security-Policy` 安全响应头（生产禁用 `unsafe-eval`、`frame-ancestors 'none'`）；
+   - `src/server/cache/redis.ts` 内存模式引入 `MAX_MEMORY_CACHE_KEYS = 20_000` 有界驱逐与 `closeCache()`；
+   - `src/server/http/api-handler.ts` 强制单次 JSON 请求体 `<= 16KB`（超限返回 `413 PAYLOAD_TOO_LARGE`）并补充 `>= 500ms` 慢请求结构化日志；`/api/health` 增加 DB/Redis 探针耗时 `latencyMs` 与 `uptimeSeconds`。
+3. **多项目一键复用引擎与稳定集成界面**：
+   - 新增零依赖 CLI `scripts/init-project.mjs`（`pnpm project:init`）：支持 `--dry-run` 预览与自定义白标/Cookie/Redis 前缀，自动用 `node:crypto` 生成 48 字节高熵 `JWT_SECRET`；
+   - 新增标准 OpenAPI 3.1.0 契约 `docs/openapi.json`（覆盖全部 13 个路由端点、`cookieAuth`、`X-Request-Id` / `Retry-After` 头与全量错误码）；
+   - 新增 `src/server/sdk.ts` 稳定下游服务端入口，统一导出认证读取、API 边界封装、缓存键构建、审计日志与脱敏日志原语。
+4. **深层链接防开放重定向回跳与跨标签页同步**：
+   - 新增 `src/lib/validations/redirect.ts`（`sanitizeRedirectPath` 严防 `//`、`/\\`、外链协议、控制字符与认证页死循环）与 `src/lib/auth-sync.ts`（按 `PORTAL_BRAND.code` 隔离的 `BroadcastChannel` 跨标签页登出同步）；
+   - `middleware.ts`、`/login`、`/register`、`Topbar` 与 `DashboardAccountContext` 协同实现未登录深层回跳（`?next=...`）、401 友好回跳及多标签页同步登出。
+
+### 13.2 V6 分步实施与验收清单
+
+- [x] **V6-Task 1（Infra）**：补齐 CSP 安全头、交付 `redirect.ts` / `auth-sync.ts` / `HealthStatus` 与双语错误码扩展、交付 `scripts/init-project.mjs` 与 `docs/openapi.json`、同步 `package.json` / `README.md` / 计划文档。
+- [x] **V6-Task 2（Backend）**：实现 `preflight.ts`、生产占位密钥拦截、有界内存缓存防 OOM、`instrumentation.ts` 优雅停机、16KB 载荷上限与慢请求日志、`/api/health` 耗时、`src/server/sdk.ts`、`middleware.ts` 深层回跳及 V6 单测扩充。
+- [x] **V6-Task 3（Frontend）**：实现 `/login` 与 `/register` 的 `Suspense` + `sanitizeRedirectPath` 深层回跳、`Topbar` 登出广播与 `DashboardAccountContext` 跨标签页同步及 401 自动携带 `next` 回跳。
+- [x] **V6-Task 4（Verifier）**：完成静态/单测/构建/`env:check`/`project:init --dry-run`、CSP 与 `413 PAYLOAD_TOO_LARGE` 与 `/api/health` 耗时实测、Chrome 深层回跳与防开放重定向拦截验收（0 CSP/Console 错误）。
+
+---
+
+## 14. v1.0.0 通用底座去耦合与封板说明
+
+为确保本项目作为多项目长期复用的纯净账户基础底座彻底零业务耦合，`v1.0.0` 正式封板前完成如下收敛：
+
+1. **移除偏企业/HR 业务耦合字段**：从 `users` 表（经正式 Drizzle 删列迁移落盘 PostgreSQL 19）、`AccountProfile`、`updateProfileSchema`、双语词典、`docs/openapi.json` 及 Dashboard UI 中彻底移除 `jobTitle` 与 `department`，回归全场景通用身份模型（`id`、`email`、`displayName`、`avatarUrl`、`bio`、`timezone`、`status`、`sessionVersion`、`loginCount`、`lastLoginAt`、`createdAt`、`updatedAt`）。
+2. **通用资料完整度权重重算**：`calculateProfileCompleteness()` 调整为纯通用字段权重（`email` 20% + `displayName` 25% + `timezone` 15% + `bio` 30% + `avatarUrl` 10% = 100%），新用户默认 60%、完善简介达 90%。
+3. **中性化演示档案与细节修正**：默认演示种子与 SMTP 注释去企业角色化，并修正基本资料卡片左侧「最后更新时间」标签显示。
+4. **封板基线**：`package.json` 与 `docs/openapi.json` 版本号统一为 `1.0.0`，全量门禁通过后由本地 Git 打标 `v1.0.0`（严格忽略 `.env.local` 与 `.data/`）。

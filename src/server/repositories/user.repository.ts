@@ -17,8 +17,6 @@ export interface CachedUserProfile {
   email: string;
   displayName: string;
   avatarUrl: string | null;
-  jobTitle: string;
-  department: string;
   bio: string;
   timezone: string;
   status: AccountStatus;
@@ -35,8 +33,6 @@ const SAFE_USER_COLUMNS = {
   email: users.email,
   displayName: users.displayName,
   avatarUrl: users.avatarUrl,
-  jobTitle: users.jobTitle,
-  department: users.department,
   bio: users.bio,
   timezone: users.timezone,
   status: users.status,
@@ -52,8 +48,6 @@ type SafeUserRow = {
   email: string;
   displayName: string;
   avatarUrl: string | null;
-  jobTitle: string;
-  department: string;
   bio: string;
   timezone: string;
   status: AccountStatus;
@@ -83,8 +77,6 @@ function serializeSafeUser(row: SafeUserRow): CachedUserProfile {
     email: row.email,
     displayName: row.displayName,
     avatarUrl: row.avatarUrl,
-    jobTitle: row.jobTitle,
-    department: row.department,
     bio: row.bio,
     timezone: row.timezone,
     status: row.status,
@@ -103,8 +95,6 @@ export function toAccountProfile(user: CachedUserProfile): AccountProfile {
     email: user.email,
     displayName: user.displayName,
     avatarUrl: user.avatarUrl,
-    jobTitle: user.jobTitle,
-    department: user.department,
     bio: user.bio,
     timezone: user.timezone,
     status: user.status,
@@ -113,10 +103,9 @@ export function toAccountProfile(user: CachedUserProfile): AccountProfile {
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
     profileCompleteness: calculateProfileCompleteness({
+      email: user.email,
       displayName: user.displayName,
       avatarUrl: user.avatarUrl,
-      jobTitle: user.jobTitle,
-      department: user.department,
       bio: user.bio,
       timezone: user.timezone,
     }),
@@ -217,8 +206,6 @@ export const userRepository = {
         passwordHash: params.passwordHash,
         displayName: params.displayName.trim(),
         avatarUrl: null,
-        jobTitle: "",
-        department: "",
         bio: "",
         timezone: params.timezone ?? "Asia/Shanghai",
         status: "active",
@@ -313,16 +300,12 @@ export const userRepository = {
 
     const updateFields: {
       displayName: string;
-      jobTitle: string;
-      department: string;
       timezone: string;
       bio: string;
       updatedAt: Date;
       avatarUrl?: string | null;
     } = {
       displayName: input.displayName,
-      jobTitle: input.jobTitle,
-      department: input.department,
       timezone: input.timezone,
       bio: input.bio,
       updatedAt: new Date(),

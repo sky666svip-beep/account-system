@@ -122,8 +122,6 @@ export interface Dictionary {
       codeInvalid: string;
       displayNameRequired: string;
       displayNameTooLong: string;
-      jobTitleTooLong: string;
-      departmentTooLong: string;
       bioTooLong: string;
       timezoneInvalid: string;
     };
@@ -169,13 +167,10 @@ export interface Dictionary {
     readonlyUidLabel: string;
     copyUidAria: string;
     uidCopiedToast: string;
+    profileUpdatedAtLabel: string;
     editableSectionTitle: string;
     displayNameLabel: string;
     displayNamePlaceholder: string;
-    jobTitleLabel: string;
-    jobTitlePlaceholder: string;
-    departmentLabel: string;
-    departmentPlaceholder: string;
     timezoneLabel: string;
     bioLabel: string;
     bioPlaceholder: string;
@@ -260,6 +255,7 @@ export interface Dictionary {
     dashboardErrorDesc: string;
     retryLoadButton: string;
     backToOverviewButton: string;
+    sessionExpiredRedirect: string;
     apiCodes: Record<string, string>;
   };
 }

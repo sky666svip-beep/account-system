@@ -48,23 +48,13 @@ const avatarUrlSchema = z
   .nullable()
   .optional();
 
-/** 更新账户基本资料的前后端同构校验规则 */
+/** 更新账户基本资料的前后端同构校验规则（通用中性身份模型） */
 export const updateProfileSchema = z.object({
   displayName: z
     .string({ required_error: "请输入显示名称" })
     .trim()
     .min(1, "显示名称不能为空")
     .max(64, "显示名称不能超过 64 个字符"),
-  jobTitle: z
-    .string()
-    .trim()
-    .max(64, "职位头衔不能超过 64 个字符")
-    .default(""),
-  department: z
-    .string()
-    .trim()
-    .max(64, "所属部门不能超过 64 个字符")
-    .default(""),
   timezone: z
     .string({ required_error: "请选择时区" })
     .trim()

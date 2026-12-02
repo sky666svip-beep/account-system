@@ -28,8 +28,6 @@ export const users = pgTable(
     passwordHash: text("password_hash").notNull(),
     displayName: varchar("display_name", { length: 64 }).notNull(),
     avatarUrl: varchar("avatar_url", { length: 512 }),
-    jobTitle: varchar("job_title", { length: 64 }).notNull().default(""),
-    department: varchar("department", { length: 64 }).notNull().default(""),
     bio: varchar("bio", { length: 280 }).notNull().default(""),
     timezone: varchar("timezone", { length: 64 })
       .notNull()

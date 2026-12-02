@@ -42,7 +42,7 @@ function DashboardFrame({ children }: { children: React.ReactNode }) {
         <Topbar
           pageTitle={pageTitle}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onLogout={() => void logout()}
+          onLogout={logout}
           isLoggingOut={isLoggingOut}
         />
 

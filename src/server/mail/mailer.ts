@@ -281,7 +281,7 @@ export function setMailSenderForTest(sender: MailSenderFn | null): void {
   globalState.__portalMailSenderOverride = sender;
 }
 
-/** 通过 QQ SMTP（或测试注入发信器）向真实收件邮箱投递 6 位双语验证码 */
+/** 通过标准 SMTP 服务（兼容 QQ / 163 / AWS SES / Resend / Gmail 等，或测试注入发信器）投递 6 位双语验证码 */
 export async function sendVerificationEmail(
   input: VerificationEmailInput
 ): Promise<void> {
@@ -302,7 +302,7 @@ export async function sendVerificationEmail(
 
   const senderName = locale === "en" ? PORTAL_BRAND.nameEn : PORTAL_BRAND.name;
 
-  // QQ SMTP 严格要求 from 发件邮箱与认证账号 SMTP_USER 完全一致
+  // 标准 SMTP（含 QQ/163 等）普遍要求发件地址与认证账号 SMTP_USER 保持一致
   await transporter.sendMail({
     from: `${senderName} <${config.user}>`,
     to: input.to,

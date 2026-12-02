@@ -20,11 +20,13 @@ interface MemoryCacheEntry {
 
 interface CacheGlobalState {
   __portalMemoryStore?: Map<string, MemoryCacheEntry>;
+  __portalMemoryMaxKeysOverride?: number | null;
   __portalRedisUrl?: string;
   __portalRedisClient?: Redis;
 }
 
-const MAX_MEMORY_KEYS_BEFORE_SWEEP = 10_000;
+/** 内存模式硬上限，防止高频限流/攻击流量导致无界增长触发 OOM */
+export const MAX_MEMORY_CACHE_KEYS = 20_000;
 const globalState = globalThis as unknown as CacheGlobalState;
 
 function getMemoryStore(): Map<string, MemoryCacheEntry> {
@@ -34,11 +36,42 @@ function getMemoryStore(): Map<string, MemoryCacheEntry> {
   return globalState.__portalMemoryStore;
 }
 
+function getEffectiveMemoryMaxKeys(): number {
+  const override = globalState.__portalMemoryMaxKeysOverride;
+  return override && override > 0 ? override : MAX_MEMORY_CACHE_KEYS;
+}
+
 function sweepExpiredMemoryKeys(store: Map<string, MemoryCacheEntry>): void {
   const now = Date.now();
   for (const [key, entry] of store.entries()) {
     if (now >= entry.expiresAt) {
       store.delete(key);
+    }
+  }
+}
+
+/** 有界容量守卫：写入前先清过期键，仍超上限则按 Map 插入顺序淘汰最老条目 */
+function ensureMemoryCapacityForInsert(
+  store: Map<string, MemoryCacheEntry>,
+  incomingKey: string
+): void {
+  if (store.has(incomingKey)) {
+    return;
+  }
+  const maxKeys = getEffectiveMemoryMaxKeys();
+  if (store.size < maxKeys) {
+    return;
+  }
+
+  sweepExpiredMemoryKeys(store);
+  if (store.size < maxKeys) {
+    return;
+  }
+
+  for (const oldestKey of store.keys()) {
+    store.delete(oldestKey);
+    if (store.size < maxKeys) {
+      break;
     }
   }
 }
@@ -113,9 +146,7 @@ export function incrementMemoryWindow(
   const existing = store.get(key);
 
   if (!existing || now >= existing.expiresAt) {
-    if (store.size >= MAX_MEMORY_KEYS_BEFORE_SWEEP) {
-      sweepExpiredMemoryKeys(store);
-    }
+    ensureMemoryCapacityForInsert(store, key);
     const expiresAt = now + windowSeconds * 1_000;
     store.set(key, { value: "1", expiresAt });
     return { count: 1, ttlSeconds: windowSeconds };
@@ -133,6 +164,36 @@ export function incrementMemoryWindow(
 /** 清空内存缓存（仅用于单元测试环境隔离） */
 export function clearMemoryCache(): void {
   getMemoryStore().clear();
+}
+
+/** 获取当前内存缓存键数量（供观测与单元测试校验有界驱逐） */
+export function getMemoryCacheSize(): number {
+  return getMemoryStore().size;
+}
+
+/** 覆盖内存缓存上限（仅限单元测试验证驱逐策略，传 null 恢复默认 20,000） */
+export function setMemoryCacheMaxKeysForTest(limit: number | null): void {
+  globalState.__portalMemoryMaxKeysOverride = limit;
+}
+
+/** 优雅关闭缓存连接与内存存储（供进程优雅停机或测试收尾调用） */
+export async function closeCache(): Promise<void> {
+  getMemoryStore().clear();
+  const client = globalState.__portalRedisClient;
+  if (!client) {
+    return;
+  }
+
+  globalState.__portalRedisClient = undefined;
+  globalState.__portalRedisUrl = undefined;
+
+  try {
+    if (client.status !== "end") {
+      await client.quit();
+    }
+  } catch {
+    client.disconnect();
+  }
 }
 
 /** 统一缓存客户端单例，按当前 REDIS_URL 自动路由至 Redis 或内存实现 */
@@ -156,9 +217,7 @@ export const cacheClient: CacheClient = {
     }
 
     const store = getMemoryStore();
-    if (store.size >= MAX_MEMORY_KEYS_BEFORE_SWEEP) {
-      sweepExpiredMemoryKeys(store);
-    }
+    ensureMemoryCapacityForInsert(store, key);
     store.set(key, {
       value,
       expiresAt: Date.now() + safeTtl * 1_000,

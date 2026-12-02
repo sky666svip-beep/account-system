@@ -19,15 +19,13 @@ import * as schema from "./schema";
 export type DbMode = "postgres" | "pglite";
 export type AppDatabase = PostgresJsDatabase<typeof schema>;
 
-/** 默认演示账号基础配置（供 PGlite 首次自举与 seed.ts 复用） */
+/** 默认演示账号基础配置（通用中性档案，供 PGlite 首次自举与 seed.ts 复用） */
 export const DEMO_USER_SEED = {
   email: "demo@portal.io",
   password: "DemoPass123!",
   displayName: "林致远",
   avatarUrl: null as string | null,
-  jobTitle: "平台架构师",
-  department: "核心基础设施部",
-  bio: "专注于高并发账户基础设施、分布式缓存架构与企业级 SaaS 平台工程。",
+  bio: "默认演示账户，用于验证登录、资料编辑与安全中心完整闭环。",
   timezone: "Asia/Shanghai",
   status: "active" as const,
 };
@@ -40,8 +38,6 @@ CREATE TABLE IF NOT EXISTS "users" (
   "password_hash" text NOT NULL,
   "display_name" varchar(64) NOT NULL,
   "avatar_url" varchar(512),
-  "job_title" varchar(64) DEFAULT '' NOT NULL,
-  "department" varchar(64) DEFAULT '' NOT NULL,
   "bio" varchar(280) DEFAULT '' NOT NULL,
   "timezone" varchar(64) DEFAULT 'Asia/Shanghai' NOT NULL,
   "status" varchar(16) DEFAULT 'active' NOT NULL,
@@ -208,8 +204,6 @@ async function bootstrapPglite(runtime: DbRuntimeState): Promise<void> {
       passwordHash,
       displayName: DEMO_USER_SEED.displayName,
       avatarUrl: DEMO_USER_SEED.avatarUrl,
-      jobTitle: DEMO_USER_SEED.jobTitle,
-      department: DEMO_USER_SEED.department,
       bio: DEMO_USER_SEED.bio,
       timezone: DEMO_USER_SEED.timezone,
       status: DEMO_USER_SEED.status,

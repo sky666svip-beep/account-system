@@ -21,8 +21,6 @@ export interface AccountProfile {
   email: string;
   displayName: string;
   avatarUrl: string | null;
-  jobTitle: string;
-  department: string;
   bio: string;
   timezone: string;
   status: AccountStatus;
@@ -33,12 +31,11 @@ export interface AccountProfile {
   profileCompleteness: number;
 }
 
-/** 资料完整度计算所需的可选字段子集 */
+/** 资料完整度计算所需的通用基础字段子集 */
 export interface ProfileCompletenessInput {
+  email?: string | null;
   displayName?: string | null;
   avatarUrl?: string | null;
-  jobTitle?: string | null;
-  department?: string | null;
   bio?: string | null;
   timezone?: string | null;
 }
@@ -165,5 +162,10 @@ export interface HealthStatus {
     db: "postgres" | "pglite";
     redis: "redis" | "memory";
   };
+  latencyMs?: {
+    db: number;
+    redis: number;
+  };
+  uptimeSeconds?: number;
   timestamp?: string;
 }

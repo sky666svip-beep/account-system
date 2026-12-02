@@ -41,8 +41,6 @@ interface ProfileEditFormProps {
 
 interface EditableFields {
   displayName: string;
-  jobTitle: string;
-  department: string;
   timezone: string;
   bio: string;
 }
@@ -54,8 +52,6 @@ const BIO_MAX_LENGTH = 280;
 function buildInitialValues(account: AccountProfile): EditableFields {
   return {
     displayName: account.displayName,
-    jobTitle: account.jobTitle,
-    department: account.department,
     timezone: account.timezone,
     bio: account.bio,
   };
@@ -87,7 +83,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-/** 基本资料查看与编辑面板（分区双栏 + 双语支持） */
+/** 基本资料查看与编辑面板（分区双栏 + 双语支持 + 纯净通用账户模型） */
 export function ProfileEditForm({
   account,
   onProfileUpdated,
@@ -148,8 +144,6 @@ export function ProfileEditForm({
   const isDirty = React.useMemo(() => {
     return (
       values.displayName !== account.displayName ||
-      values.jobTitle !== account.jobTitle ||
-      values.department !== account.department ||
       values.timezone !== account.timezone ||
       values.bio !== account.bio
     );
@@ -291,7 +285,7 @@ export function ProfileEditForm({
         <div className="rounded-lg border border-hairline bg-surface p-4 space-y-2 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="text-ink-secondary">
-              {t.dashboard.statLastLoginPrefix}
+              {t.dashboard.profileUpdatedAtLabel}
             </span>
             <span className="font-medium text-ink tabular-mono">
               {formatDateTime(account.updatedAt, account.timezone, locale)}
@@ -427,60 +421,6 @@ export function ProfileEditForm({
                 ) : null}
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <FieldLabel htmlFor="profile-job-title">
-                    {t.dashboard.jobTitleLabel}
-                  </FieldLabel>
-                  <Input
-                    id="profile-job-title"
-                    name="jobTitle"
-                    value={values.jobTitle}
-                    onChange={(event) =>
-                      handleFieldChange("jobTitle", event.target.value)
-                    }
-                    placeholder={t.dashboard.jobTitlePlaceholder}
-                    maxLength={64}
-                    hasError={Boolean(fieldErrors.jobTitle)}
-                    aria-describedby={
-                      fieldErrors.jobTitle ? "profile-job-title-error" : undefined
-                    }
-                    disabled={isSaving}
-                  />
-                  {fieldErrors.jobTitle ? (
-                    <p id="profile-job-title-error" className="text-xs text-danger-text">
-                      {fieldErrors.jobTitle}
-                    </p>
-                  ) : null}
-                </div>
-
-                <div className="space-y-1.5">
-                  <FieldLabel htmlFor="profile-department">
-                    {t.dashboard.departmentLabel}
-                  </FieldLabel>
-                  <Input
-                    id="profile-department"
-                    name="department"
-                    value={values.department}
-                    onChange={(event) =>
-                      handleFieldChange("department", event.target.value)
-                    }
-                    placeholder={t.dashboard.departmentPlaceholder}
-                    maxLength={64}
-                    hasError={Boolean(fieldErrors.department)}
-                    aria-describedby={
-                      fieldErrors.department ? "profile-department-error" : undefined
-                    }
-                    disabled={isSaving}
-                  />
-                  {fieldErrors.department ? (
-                    <p id="profile-department-error" className="text-xs text-danger-text">
-                      {fieldErrors.department}
-                    </p>
-                  ) : null}
-                </div>
-              </div>
-
               <div className="space-y-1.5">
                 <FieldLabel htmlFor="profile-timezone" required>
                   {t.dashboard.timezoneLabel}
@@ -610,10 +550,7 @@ export function ProfileEditSkeleton() {
           <div className="h-14 w-full animate-pulse rounded-md bg-surface-subtle" />
           <div className="h-14 w-full animate-pulse rounded-md bg-surface-subtle" />
           <div className="h-10 w-full animate-pulse rounded-md bg-surface-subtle" />
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="h-10 animate-pulse rounded-md bg-surface-subtle" />
-            <div className="h-10 animate-pulse rounded-md bg-surface-subtle" />
-          </div>
+          <div className="h-10 w-full animate-pulse rounded-md bg-surface-subtle" />
           <div className="h-24 w-full animate-pulse rounded-md bg-surface-subtle" />
         </Card>
       </div>

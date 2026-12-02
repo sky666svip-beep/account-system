@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { NextRequest } from "next/server";
 import { v7 as uuidv7 } from "uuid";
@@ -26,6 +28,7 @@ import {
   ALLOWED_EMAIL_DOMAINS,
   isAllowedRegistrationEmail,
 } from "@/lib/validations/email-policy";
+import { sanitizeRedirectPath } from "@/lib/validations/redirect";
 import {
   auditLogQuerySchema,
   parseUserAgent,
@@ -62,8 +65,19 @@ import {
   hashEmailForRateLimit,
   IP_LOGIN_RATE_LIMIT,
 } from "@/server/cache/rate-limiter";
-import { cacheClient, clearMemoryCache } from "@/server/cache/redis";
+import {
+  cacheClient,
+  clearMemoryCache,
+  getMemoryCacheSize,
+  incrementMemoryWindow,
+  MAX_MEMORY_CACHE_KEYS,
+  setMemoryCacheMaxKeysForTest,
+} from "@/server/cache/redis";
 import { getServerEnv, resetServerEnvCache } from "@/server/config/env";
+import {
+  isWeakOrPlaceholderSecret,
+  runProductionPreflight,
+} from "@/server/config/preflight";
 import {
   checkDbHealth,
   closeDatabase,
@@ -78,12 +92,16 @@ import {
   userSessions,
 } from "@/server/db/schema";
 import {
+  ApiBoundaryError,
   apiSuccess,
   createPublicApiHandler,
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  parseJsonBody,
   REQUEST_ID_HEADER,
   resolveRequestId,
   verifyCsrfOrigin,
 } from "@/server/http/api-handler";
+import * as serverSdk from "@/server/sdk";
 import { resolveRequestLocale } from "@/server/http/locale";
 import {
   REDACTED_PLACEHOLDER,
@@ -286,8 +304,6 @@ describe("Zod 前后端同构校验规则", () => {
   it("updateProfileSchema 应校验显示名称、时区、简介长度与头像 URL", () => {
     const valid = updateProfileSchema.safeParse({
       displayName: "张明远",
-      jobTitle: "首席架构师",
-      department: "基础架构组",
       timezone: "Asia/Shanghai",
       bio: "负责账号与权限系统演进。",
       avatarUrl: "https://cdn.example.com/avatar.png",
@@ -372,8 +388,6 @@ describe("Repository Cache-Aside 与完整认证/资料业务闭环", () => {
     // 更新资料：先写库后主动 DEL 缓存，随后读取立即返回最新持久数据
     const updated = await userRepository.updateProfile(userId, {
       displayName: "林致远 · 更新版",
-      jobTitle: "资深架构师",
-      department: "平台工程部",
       timezone: "Asia/Tokyo",
       bio: "已完成 Cache-Aside 写后失效校验。",
     });
@@ -441,14 +455,12 @@ describe("Repository Cache-Aside 与完整认证/资料业务闭环", () => {
 
     const patchedProfile = await updateCurrentAccount(authedUser!.id, {
       displayName: "林致远（已验证）",
-      jobTitle: "首席系统架构师",
-      department: "身份与访问控制部",
       timezone: "Asia/Singapore",
       bio: "全链路端到端验证通过。",
       avatarUrl: "",
     });
     expect(patchedProfile.displayName).toBe("林致远（已验证）");
-    expect(patchedProfile.jobTitle).toBe("首席系统架构师");
+    expect(patchedProfile.bio).toBe("全链路端到端验证通过。");
     expect(patchedProfile.timezone).toBe("Asia/Singapore");
     expect(patchedProfile.avatarUrl).toBeNull();
     expect(patchedProfile.profileCompleteness).toBe(90);
@@ -1260,8 +1272,6 @@ describe("V3 多端活跃会话管理与安全审计日志中心", () => {
       userId,
       {
         displayName: "审计测试用户·改",
-        jobTitle: "安全工程师",
-        department: "信息安全部",
         timezone: "Asia/Shanghai",
         bio: "审计日志回归验证",
       },
@@ -1827,5 +1837,193 @@ describe("V5 中英文国际化底座、请求语言解析与双语验证码邮�
     });
     expect(captured).toHaveLength(1);
     expect(captured[0].locale).toBe("en");
+  });
+});
+
+describe("V6 生产级韧性、安全防御纵深与多项目复用引擎", () => {
+  afterEach(() => {
+    setMemoryCacheMaxKeysForTest(null);
+    clearMemoryCache();
+  });
+
+  it("sanitizeRedirectPath 应严格放行安全站内路径并拦截各类开放重定向与循环路径", () => {
+    expect(sanitizeRedirectPath("/dashboard/security")).toBe(
+      "/dashboard/security"
+    );
+    expect(sanitizeRedirectPath("/dashboard?tab=profile#bio")).toBe(
+      "/dashboard?tab=profile#bio"
+    );
+
+    const maliciousVectors = [
+      "",
+      null,
+      undefined,
+      "https://evil.example/phish",
+      "http://evil.example",
+      "//evil.example/path",
+      "/\\evil.example",
+      "/%2f/evil.example",
+      "javascript:alert(1)",
+      "/dashboard\r\nSet-Cookie: hacked=1",
+      "/login",
+      "/login?next=/dashboard",
+      "/register",
+      "/forgot-password",
+      "/api/account",
+    ];
+
+    for (const vector of maliciousVectors) {
+      expect(sanitizeRedirectPath(vector)).toBe("/dashboard");
+    }
+  });
+
+  it("runProductionPreflight 与 isWeakOrPlaceholderSecret 应阻断弱密钥与生产 pglite", () => {
+    expect(isWeakOrPlaceholderSecret("short")).toBe(true);
+    expect(
+      isWeakOrPlaceholderSecret("replace-with-at-least-32-chars-secret-key")
+    ).toBe(true);
+    expect(
+      isWeakOrPlaceholderSecret("dev-local-jwt-secret-key-at-least-32-bytes")
+    ).toBe(true);
+    expect(isWeakOrPlaceholderSecret("a".repeat(64))).toBe(true);
+
+    const strongSecret =
+      "9f8e7d6c5b4a39281726354453627180a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    expect(isWeakOrPlaceholderSecret(strongSecret)).toBe(false);
+
+    // 生产态使用占位密钥 + pglite 必须阻断
+    const badProd = runProductionPreflight({
+      NODE_ENV: "production",
+      JWT_SECRET: "replace-with-at-least-32-chars-random-secret-key",
+      DATABASE_URL: "pglite://.data/pglite",
+      REDIS_URL: "memory",
+    });
+    expect(badProd.ok).toBe(false);
+    expect(badProd.errors.map((e) => e.code)).toEqual(
+      expect.arrayContaining([
+        "JWT_SECRET_PLACEHOLDER",
+        "PRODUCTION_PGLITE_FORBIDDEN",
+      ])
+    );
+    expect(badProd.warnings.map((w) => w.code)).toContain("REDIS_MEMORY_MODE");
+
+    // 生产态完整合规配置应全部通过零错误零告警
+    const goodProd = runProductionPreflight({
+      NODE_ENV: "production",
+      JWT_SECRET: strongSecret,
+      DATABASE_URL: "postgresql://portal:strong_db_pass@db:5432/account_portal",
+      REDIS_URL: "redis://redis:6379",
+      APP_DEMO_MODE: "false",
+    });
+    expect(goodProd.ok).toBe(true);
+    expect(goodProd.errors).toHaveLength(0);
+    expect(goodProd.warnings).toHaveLength(0);
+  });
+
+  it("内存缓存有界驱逐应防止无限增长触发 OOM", async () => {
+    expect(MAX_MEMORY_CACHE_KEYS).toBe(20_000);
+    setMemoryCacheMaxKeysForTest(5);
+
+    for (let i = 1; i <= 7; i += 1) {
+      await cacheClient.set(`oom:k${i}`, `v${i}`, 60);
+    }
+
+    expect(getMemoryCacheSize()).toBe(5);
+    await expect(cacheClient.get("oom:k1")).resolves.toBeNull();
+    await expect(cacheClient.get("oom:k2")).resolves.toBeNull();
+    await expect(cacheClient.get("oom:k7")).resolves.toBe("v7");
+
+    // 滑动/固定窗口计数写入同样受上限约束
+    for (let i = 1; i <= 8; i += 1) {
+      incrementMemoryWindow(`oom:rl:${i}`, 60);
+    }
+    expect(getMemoryCacheSize()).toBeLessThanOrEqual(5);
+  });
+
+  it("parseJsonBody 应对超过 16KB 的请求载荷抛出 413 PAYLOAD_TOO_LARGE", async () => {
+    expect(DEFAULT_MAX_JSON_BODY_BYTES).toBe(16 * 1024);
+
+    const oversizedPayload = JSON.stringify({
+      email: "demo@portal.io",
+      padding: "x".repeat(20_000),
+    });
+
+    // 1. 直接触发 parseJsonBody 实际字节数拦截
+    await expect(
+      parseJsonBody(
+        new Request("http://localhost:3000/api/auth/login", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: oversizedPayload,
+        })
+      )
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiBoundaryError &&
+        err.status === 413 &&
+        err.code === "PAYLOAD_TOO_LARGE"
+    );
+
+    // 2. 通过统一包装器返回标准 HTTP 413 ApiError 响应
+    const handler = createPublicApiHandler("test/payload", async ({ request, requestId }) => {
+      await parseJsonBody(request);
+      return apiSuccess({ ok: true }, { requestId });
+    });
+
+    const response = await handler(
+      new NextRequest("http://localhost:3000/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(oversizedPayload, "utf8")),
+        },
+        body: oversizedPayload,
+      }),
+      undefined
+    );
+
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      error: { code: "PAYLOAD_TOO_LARGE" },
+    });
+  });
+
+  it("src/server/sdk.ts 导出完整且 scripts/init-project.mjs --dry-run 输出合规多项目配置", () => {
+    expect(typeof serverSdk.getOptionalCurrentUser).toBe("function");
+    expect(typeof serverSdk.requireCurrentUser).toBe("function");
+    expect(typeof serverSdk.verifySessionToken).toBe("function");
+    expect(typeof serverSdk.getAuthCookieName).toBe("function");
+    expect(typeof serverSdk.createAuthApiHandler).toBe("function");
+    expect(typeof serverSdk.createPublicApiHandler).toBe("function");
+    expect(typeof serverSdk.parseJsonBody).toBe("function");
+    expect(typeof serverSdk.apiSuccess).toBe("function");
+    expect(typeof serverSdk.apiError).toBe("function");
+    expect(typeof serverSdk.buildCacheKey).toBe("function");
+    expect(typeof serverSdk.recordAuditLog).toBe("function");
+    expect(typeof serverSdk.logger.info).toBe("function");
+    expect(serverSdk.PORTAL_BRAND.name.length).toBeGreaterThan(0);
+
+    const scriptPath = path.resolve(process.cwd(), "scripts/init-project.mjs");
+    const stdout = execFileSync(
+      "node",
+      [
+        scriptPath,
+        "--dry-run",
+        "--name=星云门户",
+        "--name-en=Nebula Portal",
+        "--code=NEBULA",
+        "--cookie=nebula_session",
+        "--prefix=nebula",
+      ],
+      { encoding: "utf8" }
+    );
+
+    expect(stdout).toContain('NEXT_PUBLIC_APP_NAME="星云门户"');
+    expect(stdout).toContain('NEXT_PUBLIC_APP_NAME_EN="Nebula Portal"');
+    expect(stdout).toContain('NEXT_PUBLIC_APP_CODE="NEBULA"');
+    expect(stdout).toContain('SESSION_COOKIE_NAME="nebula_session"');
+    expect(stdout).toContain('CACHE_KEY_PREFIX="nebula"');
+    expect(stdout).toMatch(/JWT_SECRET="[0-9a-f]{96}"/);
   });
 });

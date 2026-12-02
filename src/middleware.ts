@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { sanitizeRedirectPath } from "@/lib/validations/redirect";
 import { getAuthCookieName, verifySessionToken } from "@/server/auth/jwt";
 
 const PUBLIC_AUTH_ROUTES = new Set(["/login", "/register", "/forgot-password"]);
@@ -13,12 +14,12 @@ function resolveEdgeRequestId(request: NextRequest): string {
 }
 
 /**
- * Next.js Edge 路由守卫（零数据库查询，毫秒级无闪烁重定向 + 全链路 X-Request-Id 透传）
- * - 未登录访问 /dashboard 及子路由 -> 302 跳转至 /login
+ * Next.js Edge 路由守卫（零数据库查询，毫秒级无闪烁重定向 + 深层链接安全回跳 + 全链路 X-Request-Id）
+ * - 未登录访问 /dashboard 及子路由 -> 302 跳转至 /login（深层子路径自动附加经净化的 ?next=...）
  * - 已登录访问 /login、/register、/forgot-password -> 302 跳转至 /dashboard
  */
 export async function middleware(request: NextRequest): Promise<NextResponse> {
-  const { pathname } = request.nextUrl;
+  const { pathname, search } = request.nextUrl;
   const cookieName = getAuthCookieName();
   const requestId = resolveEdgeRequestId(request);
   const token = request.cookies.get(cookieName)?.value;
@@ -30,6 +31,11 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
   if (isDashboardRoute && !session) {
     const loginUrl = new URL("/login", request.url);
+    const safeNext = sanitizeRedirectPath(`${pathname}${search}`, "/dashboard");
+    if (safeNext !== "/dashboard") {
+      loginUrl.searchParams.set("next", safeNext);
+    }
+
     const response = NextResponse.redirect(loginUrl, { status: 302 });
     if (token) {
       response.cookies.delete(cookieName);

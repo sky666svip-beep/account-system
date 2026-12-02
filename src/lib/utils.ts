@@ -7,11 +7,10 @@ const COMPLETENESS_WEIGHTS: ReadonlyArray<{
   key: keyof ProfileCompletenessInput;
   weight: number;
 }> = [
-  { key: "displayName", weight: 20 },
+  { key: "email", weight: 20 },
+  { key: "displayName", weight: 25 },
   { key: "timezone", weight: 15 },
-  { key: "jobTitle", weight: 20 },
-  { key: "department", weight: 15 },
-  { key: "bio", weight: 20 },
+  { key: "bio", weight: 30 },
   { key: "avatarUrl", weight: 10 },
 ];
 

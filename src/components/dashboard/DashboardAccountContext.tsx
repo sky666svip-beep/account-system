@@ -2,8 +2,10 @@
 
 import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { subscribeAuthEvents } from "@/lib/auth-sync";
 import { getLocalizedApiError } from "@/lib/i18n";
 import type { AccountProfile, ApiResponse } from "@/lib/types";
+import { sanitizeRedirectPath } from "@/lib/validations/redirect";
 import { useLocale } from "@/components/layout/LocaleProvider";
 import type { DashboardSection } from "@/components/layout/Sidebar";
 import { useToast } from "@/components/ui/Toast";
@@ -23,7 +25,18 @@ interface DashboardAccountContextValue {
 const DashboardAccountContext =
   React.createContext<DashboardAccountContextValue | null>(null);
 
-/** 仪表盘全局账户状态上下文，保障侧边栏、顶栏、概览卡片、资料表单与安全中心实时联动 */
+function buildSessionExpiredLoginHref(fallbackPathname: string): string {
+  const rawPath =
+    typeof window !== "undefined"
+      ? `${window.location.pathname}${window.location.search}`
+      : fallbackPathname;
+  const safeNext = sanitizeRedirectPath(rawPath, "/dashboard");
+  return safeNext === "/dashboard"
+    ? "/login"
+    : `/login?next=${encodeURIComponent(safeNext)}`;
+}
+
+/** 仪表盘全局账户状态上下文，保障多组件联动、401 安全回跳与跨标签页登出同步 */
 export function DashboardAccountProvider({
   children,
 }: {
@@ -36,8 +49,11 @@ export function DashboardAccountProvider({
 
   const localeRef = React.useRef(locale);
   const dictRef = React.useRef(t);
+  const pathnameRef = React.useRef(pathname);
+  const isLoggingOutRef = React.useRef(false);
   localeRef.current = locale;
   dictRef.current = t;
+  pathnameRef.current = pathname;
 
   const [account, setAccountState] = React.useState<AccountProfile | null>(null);
   const [isLoading, setIsLoading] = React.useState(true);
@@ -58,7 +74,8 @@ export function DashboardAccountProvider({
       });
 
       if (response.status === 401) {
-        router.replace("/login");
+        toast.info(dictRef.current.errors.sessionExpiredRedirect);
+        router.replace(buildSessionExpiredLoginHref(pathnameRef.current));
         router.refresh();
         return;
       }
@@ -83,11 +100,22 @@ export function DashboardAccountProvider({
     } finally {
       setIsLoading(false);
     }
-  }, [router]);
+  }, [router, toast]);
 
   React.useEffect(() => {
     void fetchAccount();
   }, [fetchAccount]);
+
+  // 订阅同源其他标签页的退出登录事件，收到广播后立即清理状态并跳转登录页
+  React.useEffect(() => {
+    return subscribeAuthEvents((event) => {
+      if (event.type !== "logout" || isLoggingOutRef.current) return;
+      setAccountState(null);
+      toast.info(dictRef.current.errors.sessionExpiredRedirect);
+      router.replace("/login");
+      router.refresh();
+    });
+  }, [router, toast]);
 
   React.useEffect(() => {
     if (!account || pathname !== "/dashboard") return;
@@ -133,7 +161,8 @@ export function DashboardAccountProvider({
   }, []);
 
   const logout = React.useCallback(async () => {
-    if (isLoggingOut) return;
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
     setIsLoggingOut(true);
 
     try {
@@ -149,7 +178,7 @@ export function DashboardAccountProvider({
       router.replace("/login");
       router.refresh();
     }
-  }, [isLoggingOut, router, toast]);
+  }, [router, toast]);
 
   const value = React.useMemo<DashboardAccountContextValue>(
     () => ({

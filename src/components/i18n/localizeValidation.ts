@@ -52,8 +52,6 @@ export function localizeValidationMessage(
       ? v.displayNameTooLong
       : v.displayNameRequired;
   }
-  if (rawMessage.includes("职位")) return v.jobTitleTooLong;
-  if (rawMessage.includes("部门")) return v.departmentTooLong;
   if (rawMessage.includes("简介")) return v.bioTooLong;
   if (rawMessage.includes("时区")) return v.timezoneInvalid;
 

@@ -3,6 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { ChevronRight, LogOut, Menu } from "lucide-react";
+import { broadcastAuthEvent } from "@/lib/auth-sync";
 import { Button } from "@/components/ui/Button";
 import { LanguageToggle } from "@/components/layout/LanguageToggle";
 import { useLocale } from "@/components/layout/LocaleProvider";
@@ -11,11 +12,11 @@ import { ThemeToggle } from "@/components/layout/ThemeToggle";
 interface TopbarProps {
   pageTitle?: string;
   onOpenMobileMenu: () => void;
-  onLogout: () => void;
+  onLogout: () => Promise<void> | void;
   isLoggingOut: boolean;
 }
 
-/** 仪表盘顶部状态栏（高度 56px + 1px 底边框 + 动态双语面包屑 + 语言/主题切换） */
+/** 仪表盘顶部状态栏（高度 56px + 1px 底边框 + 动态双语面包屑 + 语言/主题切换 + 跨标签页登出广播） */
 export function Topbar({
   pageTitle,
   onOpenMobileMenu,
@@ -24,6 +25,12 @@ export function Topbar({
 }: TopbarProps) {
   const { t } = useLocale();
   const resolvedTitle = pageTitle ?? t.dashboard.breadcrumbAccount;
+
+  const handleLogout = async () => {
+    if (isLoggingOut) return;
+    await onLogout();
+    broadcastAuthEvent("logout");
+  };
 
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3 sm:gap-3 sm:px-6">
@@ -79,7 +86,7 @@ export function Topbar({
         <Button
           variant="secondary"
           size="sm"
-          onClick={onLogout}
+          onClick={() => void handleLogout()}
           isLoading={isLoggingOut}
           loadingText={t.dashboard.loggingOut}
           className="h-9 px-2.5 sm:px-3"

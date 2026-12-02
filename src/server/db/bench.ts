@@ -180,7 +180,7 @@ export async function runDatabaseBenchmark(rows: number): Promise<void> {
     await db.execute(sql`
       INSERT INTO "users" (
         "id", "email", "password_hash", "display_name",
-        "job_title", "department", "bio", "timezone",
+        "bio", "timezone",
         "status", "session_version", "login_count", "created_at", "updated_at"
       )
       SELECT
@@ -188,8 +188,6 @@ export async function runDatabaseBenchmark(rows: number): Promise<void> {
         'bench-' || lpad(gs::text, 7, '0') || ${BENCH_EMAIL_SUFFIX},
         '$argon2id$v=19$m=19456,t=2,p=1$benchplaceholder$benchplaceholderhash',
         'Bench User ' || gs::text,
-        'Platform Engineer',
-        'Infrastructure',
         'Synthetic benchmark record',
         'Asia/Shanghai',
         'active',

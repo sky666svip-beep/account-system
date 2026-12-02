@@ -17,9 +17,14 @@ import {
 import { SecurityServiceError } from "@/server/services/security.service";
 
 export const REQUEST_ID_HEADER = "X-Request-Id";
+/** 单次 JSON 请求体最大允许字节数（16KB），防范大载荷内存 DoS */
+export const DEFAULT_MAX_JSON_BODY_BYTES = 16 * 1024;
+/** 慢请求告警阈值（毫秒） */
+export const SLOW_REQUEST_THRESHOLD_MS = 500;
 
 const SAFE_REQUEST_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MUTATING_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+const payloadSizeEncoder = new TextEncoder();
 
 /** API 边界校验异常（JSON 语法错误、Zod 参数校验失败等） */
 export class ApiBoundaryError extends Error {
@@ -125,15 +130,48 @@ export function verifyCsrfOrigin(
   return { ok: false, origin: originHeader };
 }
 
-/** 安全解析 JSON 请求体，支持可选 Zod Schema 同步校验 */
+/** 安全解析 JSON 请求体（内置 16KB 载荷防 DoS 守卫，支持可选 Zod Schema 同步校验） */
 export async function parseJsonBody<T = unknown>(
   request: Request,
   schema?: ZodType<T>,
-  invalidFallbackMessage = "提交的数据格式有误"
+  invalidFallbackMessage = "提交的数据格式有误",
+  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES
 ): Promise<T> {
+  const contentLengthHeader = request.headers.get("content-length")?.trim();
+  if (contentLengthHeader) {
+    const declaredLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      throw new ApiBoundaryError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "请求体过大，已超出单次接口大小限制"
+      );
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    throw new ApiBoundaryError(
+      400,
+      "INVALID_JSON",
+      "请求体格式无效，请发送合法的 JSON 数据"
+    );
+  }
+
+  const actualBytes = payloadSizeEncoder.encode(rawText).byteLength;
+  if (actualBytes > maxBytes) {
+    throw new ApiBoundaryError(
+      413,
+      "PAYLOAD_TOO_LARGE",
+      "请求体过大，已超出单次接口大小限制"
+    );
+  }
+
   let rawBody: unknown;
   try {
-    rawBody = await request.json();
+    rawBody = JSON.parse(rawText);
   } catch {
     throw new ApiBoundaryError(
       400,
@@ -297,7 +335,7 @@ export interface AuthenticatedApiHandlerContext extends ApiHandlerContext {
   user: AuthenticatedUser;
 }
 
-/** 公开 API 路由统一包装器（Request-Id + CSRF Origin 校验 + 统一异常处理） */
+/** 公开 API 路由统一包装器（Request-Id + CSRF Origin 校验 + 慢请求告警 + 统一异常处理） */
 export function createPublicApiHandler<TExtra = unknown>(
   scope: string,
   handler: (
@@ -307,7 +345,9 @@ export function createPublicApiHandler<TExtra = unknown>(
   options?: { fallbackMessage?: string }
 ): (request: NextRequest, routeContext: TExtra) => Promise<NextResponse> {
   return async (request: NextRequest, routeContext: TExtra) => {
+    const startTime = performance.now();
     const requestId = resolveRequestId(request);
+    let response: NextResponse;
 
     const csrfCheck = verifyCsrfOrigin(request);
     if (!csrfCheck.ok) {
@@ -317,32 +357,49 @@ export function createPublicApiHandler<TExtra = unknown>(
         { origin: csrfCheck.origin, method: request.method },
         requestId
       );
-      return apiError({
+      response = apiError({
         status: 403,
         code: "CSRF_FORBIDDEN",
         message: "请求来源校验未通过",
         requestId,
       });
+    } else {
+      try {
+        const rawResponse = await handler(
+          {
+            request,
+            requestId,
+            ip: extractClientIp(request),
+            userAgent: request.headers.get("user-agent"),
+          },
+          routeContext
+        );
+        response = attachStandardHeaders(rawResponse, requestId);
+      } catch (error) {
+        response = handleApiError(error, {
+          scope,
+          requestId,
+          fallbackMessage: options?.fallbackMessage,
+        });
+      }
     }
 
-    try {
-      const response = await handler(
-        {
-          request,
-          requestId,
-          ip: extractClientIp(request),
-          userAgent: request.headers.get("user-agent"),
-        },
-        routeContext
-      );
-      return attachStandardHeaders(response, requestId);
-    } catch (error) {
-      return handleApiError(error, {
+    const durationMs = Number((performance.now() - startTime).toFixed(1));
+    if (durationMs >= SLOW_REQUEST_THRESHOLD_MS) {
+      logger.warn(
         scope,
-        requestId,
-        fallbackMessage: options?.fallbackMessage,
-      });
+        "检测到慢接口响应",
+        {
+          durationMs,
+          method: request.method,
+          pathname: request.nextUrl?.pathname ?? "",
+          status: response.status,
+        },
+        requestId
+      );
     }
+
+    return response;
   };
 }
 

@@ -7,13 +7,13 @@
 ## 1. 核心能力总览
 
 - **认证闭环**：邮箱密码登录（防枚举常量时间校验 + 滑动/固定窗口防爆破）、主流邮箱白名单自助注册（内置 26 个主流服务商、防临时邮箱）、6 位加密随机邮箱验证码（SMTP 465 SSL + HMAC-SHA256 哈希落缓存）、强密码策略（8～64 位、无空白、大小写 + 数字）与找回密码（强制踢出全部旧端）。
-- **个人工作空间（`/dashboard`）**：账户概览 4 列核心指标卡（状态 / 资料完整度 / 累计登录 / 加入时长与时区）、基本资料查看与编辑（Cache-Aside 缓存写后主动失效）。
+- **个人工作空间（`/dashboard`）**：纯净通用身份资料模型（仅保留全场景通用的 `displayName`、`avatarUrl`、`bio`、`timezone` 及系统状态字段，零 B2B/HR 业务字段耦合），提供账户概览 4 列核心指标卡（状态 / 资料完整度 / 累计登录 / 加入时长与时区）与基本资料查看编辑（Cache-Aside 缓存写后主动失效）。
 - **企业级安全中心（`/dashboard/security`）**：
   - 顶部 3 列安全态势摘要（活跃设备数、Argon2id + `sessionVersion` 会话版本保护、近期安全审计计数与异常失败告警）；
   - 多端活跃会话可视化、单设备远程踢下线（`DELETE`）、一键下线其他所有设备（重签当前端 Cookie 保持在线、旧端全灭 `401`）；
   - 登录密码修改（「当前密码 + 绑定邮箱验证码」双重校验，保留当前设备在线并令其他旧端立即失效）；
   - 安全审计日志中心（9 类事件留痕、4 分类筛选与增量分页）。
-- **多项目可复用与生产级底座**：零硬编码中英文白标品牌、Cookie 名称与 Redis 键前缀环境变量隔离、右上角无闪烁中英文切换（`zh` / `en` + 双语验证码邮件）、HTTP 安全响应头、API 写接口 CSRF `Origin` 校验、`X-Request-Id` 链路追踪、敏感字段递归脱敏 JSON 日志、GitHub Actions CI、版本化 Drizzle SQL 迁移、无锁分批历史数据清理与 PostgreSQL 19 索引基准压测脚本。
+- **多项目可复用与生产级底座**：零硬编码中英文白标品牌、`pnpm project:init` 一键衍生隔离配置、`src/server/sdk.ts` 稳定服务端复用入口、`docs/openapi.json`（OpenAPI 3.1.0 机器可读契约）、右上角无闪烁中英文切换（`zh` / `en` + 双语验证码邮件）、未登录深层链接回跳（防开放重定向）与跨标签页登出同步、HTTP 安全头（含 CSP）、CSRF `Origin` 校验、16KB JSON 载荷防 DoS、有界内存缓存防 OOM、生产配置预检（`pnpm env:check`）、`SIGTERM`/`SIGINT` 优雅停机、GitHub Actions CI、版本化 Drizzle SQL 迁移、无锁分批历史数据清理与 PostgreSQL 19 索引基准压测脚本。
 
 ---
 
@@ -99,6 +99,35 @@ pnpm db:migrate
 | **注册邮箱白名单扩展** | `EXTRA_ALLOWED_EMAIL_DOMAINS` | 空 | 逗号分隔追加企业内部域名（如 `mycompany.com,corp.cn`），内置 26 个主流个人邮箱白名单继续生效 |
 | **演示模式关闭** | `APP_DEMO_MODE`<br>`NEXT_PUBLIC_APP_DEMO_MODE` | `false`<br>`false` | 生产环境务必保持 `false`，隐藏登录页演示账号一键填入条 |
 
+### 一键衍生新项目隔离配置（`pnpm project:init`）
+
+无需手改模板，一条命令自动生成带 **48 字节高熵随机 `JWT_SECRET`** 与独立 Cookie/Redis 命名空间的 `.env.local`（可先用 `--dry-run` 预览）：
+
+```bash
+pnpm project:init -- --dry-run \
+  --name="星云门户" \
+  --name-en="Nebula Portal" \
+  --code="NEBULA" \
+  --cookie="nebula_session" \
+  --prefix="nebula" \
+  --locale-cookie="nebula_locale"
+```
+
+### 下游服务端稳定集成 SDK（`src/server/sdk.ts`）
+
+业务模块或其他 Next.js Route Handlers / Server Components 请统一从 `@/server/sdk` 引入鉴权、边界守卫、缓存命名空间与审计日志原语，避免直接耦合内部 Repository 实现：
+
+```ts
+import {
+  apiSuccess,
+  buildCacheKey,
+  createAuthApiHandler,
+  getOptionalCurrentUser,
+  recordAuditLog,
+  requireCurrentUser,
+} from "@/server/sdk";
+```
+
 ---
 
 ## 5. API 契约与错误码规范
@@ -109,7 +138,7 @@ pnpm db:migrate
 - 失败：`{ "ok": false, "error": { "code": "ERROR_CODE", "message": "中文错误提示", "fieldErrors": { ... } } }`
 - 所有 API 响应统一携带 `X-Request-Id` 与 `Cache-Control: no-store`。
 
-### 5.2 接口清单（共 11 个路由）
+### 5.2 接口清单（共 13 个路由，完整 OpenAPI 3.1 契约见 [`docs/openapi.json`](./docs/openapi.json)）
 
 | 方法与路径 | 鉴权 | 功能说明 |
 | :--- | :--- | :--- |
@@ -137,16 +166,18 @@ pnpm db:migrate
 | `403` | `CSRF_FORBIDDEN` / `ACCOUNT_DISABLED` | 写接口跨站 `Origin` 校验失败，或账户处于禁用态 |
 | `404` | `NOT_FOUND` | 目标会话不存在或不属于当前用户 |
 | `409` | `EMAIL_ALREADY_EXISTS` | 注册邮箱已被占用 |
+| `413` | `PAYLOAD_TOO_LARGE` | 单次 JSON 请求体超过 16KB 大小上限 |
 | `429` | `RATE_LIMITED` | 触发登录防爆破、发码 60s 冷却或 IP/邮箱频率限流（附 `Retry-After`） |
 | `500` / `503` | `INTERNAL_ERROR` / `MAIL_SEND_FAILED` | 服务端异常或上游 SMTP 投递失败 |
 
 ---
 
-## 6. 安全基线与可观测性
+## 6. 安全基线、韧性与可观测性
 
-- **全局 HTTP 安全响应头**（`next.config.ts`）：自动下发 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`、`Permissions-Policy: camera=(), microphone=(), geolocation=()`。
-- **写接口 CSRF 防护**：所有 `POST` / `PATCH` / `DELETE` / `PUT` 请求在携带 `Origin` 头时，严格校验同源 `Host`（遵循 `TRUST_PROXY` 控制是否信任 `X-Forwarded-Host`）或 `ALLOWED_ORIGINS` 白名单，跨站请求直接返回 `403 CSRF_FORBIDDEN`。
-- **链路追踪与脱敏日志**：中间件与 API 边界统一透传/生成 `X-Request-Id`；服务端输出单行结构化 JSON 日志并自动递归脱敏 `password`、`passwordHash`、`code`、`token`、`cookie`、`authorization`、`secret`、`smtpPass`、`pass` 为 `[REDACTED]`。
+- **全局 HTTP 安全响应头与 CSP**（`next.config.ts`）：自动下发 `Content-Security-Policy`（生产禁 `unsafe-eval`、`frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: strict-origin-when-cross-origin`、`Permissions-Policy: camera=(), microphone=(), geolocation=()`。
+- **写接口 CSRF 与载荷防 DoS**：所有 `POST` / `PATCH` / `DELETE` / `PUT` 请求在携带 `Origin` 头时，严格校验同源 `Host`（遵循 `TRUST_PROXY` 控制是否信任 `X-Forwarded-Host`）或 `ALLOWED_ORIGINS` 白名单（跨站返回 `403 CSRF_FORBIDDEN`）；JSON 载荷限制 `<= 16KB`（超限返回 `413 PAYLOAD_TOO_LARGE`）；内存缓存模式具备 `20,000` 键有界驱逐防 OOM。
+- **深层链接防开放重定向与跨标签页同步**：未登录访问深层受保护页自动跳转 `/login?next=...` 并在登录/注册后直达目标页（经 `sanitizeRedirectPath` 严防开放重定向与死循环）；任一标签页退出登录通过按 `PORTAL_BRAND.code` 隔离的 `BroadcastChannel` 同步登出其余标签页。
+- **可观测性与优雅停机**：全链路 `X-Request-Id`、敏感字段递归脱敏 JSON 日志、`>= 500ms` 慢请求告警、`/api/health` 返回 DB/Redis 探针耗时 `latencyMs` 与 `uptimeSeconds`；通过 `src/instrumentation.ts` 监听 `SIGTERM`/`SIGINT` 优雅排空 PG 与 Redis 连接池。
 
 ---
 
@@ -158,6 +189,10 @@ pnpm typecheck        # TypeScript 严格类型检查
 pnpm lint             # ESLint 校验
 pnpm test             # 运行 Vitest 全量单测
 pnpm build            # 构建 Next.js Standalone 生产产物
+
+# 生产发布预检与多项目初始化
+pnpm env:check                       # 预检 JWT_SECRET 强度/占位词与生产数据库/缓存合规性（生产态阻断项退出码 1）
+pnpm project:init -- --help          # 一键生成隔离的白标/Cookie/Redis/48B 随机密钥配置
 
 # 数据库版本化迁移、运维与性能基线
 pnpm db:generate                     # 根据 src/server/db/schema.ts 生成新 SQL 迁移至 drizzle/

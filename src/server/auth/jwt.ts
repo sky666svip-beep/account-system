@@ -80,9 +80,30 @@ export function parseExpiresInSeconds(
   return Math.max(1, amount * (unitSeconds[unit] ?? 1));
 }
 
+const TEMPLATE_PLACEHOLDER_PATTERNS = [
+  "replace-with",
+  "change_me",
+  "change-me",
+] as const;
+
+function hasTemplatePlaceholderSecret(secret: string): boolean {
+  const lower = secret.toLowerCase();
+  return TEMPLATE_PLACEHOLDER_PATTERNS.some((pattern) =>
+    lower.includes(pattern)
+  );
+}
+
 function getJwtSecretBytes(): Uint8Array {
   const configured = process.env.JWT_SECRET?.trim();
   if (configured && configured.length >= 32) {
+    if (
+      process.env.NODE_ENV === "production" &&
+      hasTemplatePlaceholderSecret(configured)
+    ) {
+      throw new Error(
+        "生产环境严禁使用模板占位 JWT_SECRET（命中 replace-with / change_me），请替换为随机高熵密钥"
+      );
+    }
     return textEncoder.encode(configured);
   }
 

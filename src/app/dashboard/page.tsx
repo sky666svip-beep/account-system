@@ -77,9 +77,7 @@ export default function DashboardPage() {
           </p>
         </div>
         <p className="text-xs text-ink-secondary tabular-mono">
-          {account.department || account.jobTitle
-            ? [account.department, account.jobTitle].filter(Boolean).join(" · ")
-            : account.email}
+          {account.email}
         </p>
       </div>
 

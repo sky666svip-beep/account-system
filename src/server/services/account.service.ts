@@ -121,9 +121,6 @@ export async function updateCurrentAccount(
   if (previous) {
     if (previous.displayName !== updated.displayName)
       changedFields.push("显示名称");
-    if (previous.jobTitle !== updated.jobTitle) changedFields.push("职位头衔");
-    if (previous.department !== updated.department)
-      changedFields.push("所属部门");
     if (previous.timezone !== updated.timezone) changedFields.push("时区设置");
     if (previous.bio !== updated.bio) changedFields.push("个人简介");
     if (previous.avatarUrl !== updated.avatarUrl) changedFields.push("头像地址");
