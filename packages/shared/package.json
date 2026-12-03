@@ -1,0 +1,73 @@
+{
+  "name": "@account-system/shared",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": [
+    "*.css"
+  ],
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "exports": {
+    "./types": "./src/types/index.ts",
+    "./utils": "./src/utils/index.ts",
+    "./validations": "./src/validations/index.ts",
+    "./auth/jwt": "./src/auth/jwt.ts",
+    "./auth/password": "./src/auth/password.ts",
+    "./config": "./src/config/index.ts",
+    "./next-config": {
+      "types": "./src/config/next-config.d.ts",
+      "default": "./src/config/next-config.cjs"
+    },
+    "./db/schema": "./src/db/schema.ts",
+    "./db": "./src/db/index.ts",
+    "./db/migrate": "./src/db/migrate.ts",
+    "./db/seed": "./src/db/seed.ts",
+    "./db/cleanup": "./src/db/cleanup.ts",
+    "./db/bench": "./src/db/bench.ts",
+    "./cache": "./src/cache/index.ts",
+    "./http": "./src/http/index.ts",
+    "./ui": "./src/ui/index.ts",
+    "./styles/swiss-theme.css": "./src/styles/swiss-theme.css"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@node-rs/argon2": "^2.2.2",
+    "@radix-ui/react-label": "^2.1.7",
+    "@radix-ui/react-slot": "^1.2.3",
+    "clsx": "^2.1.1",
+    "dotenv": "^16.5.0",
+    "drizzle-orm": "^0.45.4",
+    "ioredis": "^5.11.1",
+    "jose": "^6.0.0",
+    "lru-cache": "^11.1.0",
+    "lucide-react": "^0.577.0",
+    "postgres": "^3.4.5",
+    "tailwind-merge": "^3.7.2",
+    "uuid": "^11.1.1",
+    "zod": "^3.25.76"
+  },
+  "peerDependencies": {
+    "next": ">=15.0.0",
+    "next-themes": ">=0.4.0",
+    "react": ">=19.0.0",
+    "react-dom": ">=19.0.0"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3.3.7",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "eslint": "^9.39.4",
+    "eslint-config-next": "^15.5.29",
+    "next": "^15.5.29",
+    "next-themes": "^0.4.6",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

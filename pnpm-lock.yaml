@@ -7,31 +7,95 @@ settings:
 importers:
 
   .:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+      dotenv:
+        specifier: ^16.5.0
+        version: 16.5.0
+      drizzle-kit:
+        specifier: ^0.31.11
+        version: 0.31.11
+      tsx:
+        specifier: ^4.21.0
+        version: 4.23.15
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+
+  apps/admin:
     dependencies:
-      '@electric-sql/pglite':
-        specifier: ^0.6.1
-        version: 0.6.1
-      '@node-rs/argon2':
-        specifier: ^2.2.2
-        version: 2.2.2
-      '@radix-ui/react-label':
-        specifier: ^2.1.7
-        version: 2.1.17(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@radix-ui/react-slot':
-        specifier: ^1.2.3
-        version: 1.5.0(@types/react@19.3.3)(react@19.3.1)
-      clsx:
-        specifier: ^2.1.1
-        version: 2.1.1
+      '@account-system/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       drizzle-orm:
         specifier: ^0.45.4
         version: 0.45.4(@electric-sql/pglite@0.6.1)(postgres@3.4.10)
-      ioredis:
-        specifier: ^5.11.1
-        version: 5.11.1
-      jose:
-        specifier: ^6.0.0
-        version: 6.2.18
+      lucide-react:
+        specifier: ^0.577.0
+        version: 0.577.0(react@19.3.1)
+      next:
+        specifier: ^15.5.29
+        version: 15.5.29(@types/node@22.20.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      next-themes:
+        specifier: ^0.4.6
+        version: 0.4.6(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react:
+        specifier: ^19.1.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.1.0
+        version: 19.3.1(react@19.3.1)
+      uuid:
+        specifier: ^11.1.1
+        version: 11.1.1
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+    devDependencies:
+      '@eslint/eslintrc':
+        specifier: ^3.3.7
+        version: 3.3.7
+      '@tailwindcss/postcss':
+        specifier: ^4.3.5
+        version: 4.3.5
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.3
+      '@types/react-dom':
+        specifier: ^19.1.0
+        version: 19.3.0(@types/react@19.3.3)
+      dotenv:
+        specifier: ^16.5.0
+        version: 16.5.0
+      eslint:
+        specifier: ^9.39.4
+        version: 9.39.5(jiti@2.7.0)
+      eslint-config-next:
+        specifier: ^15.5.29
+        version: 15.5.29(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3)
+      tailwindcss:
+        specifier: ^4.3.5
+        version: 4.3.5
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.7
+        version: 3.2.7(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
+
+  apps/portal:
+    dependencies:
+      '@account-system/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@electric-sql/pglite@0.6.1)(postgres@3.4.10)
       lucide-react:
         specifier: ^0.577.0
         version: 0.577.0(react@19.3.1)
@@ -44,18 +108,12 @@ importers:
       nodemailer:
         specifier: ^10.6.2
         version: 10.6.2
-      postgres:
-        specifier: ^3.4.5
-        version: 3.4.10
       react:
         specifier: ^19.1.0
         version: 19.3.1
       react-dom:
         specifier: ^19.1.0
         version: 19.3.1(react@19.3.1)
-      tailwind-merge:
-        specifier: ^3.7.2
-        version: 3.7.2
       uuid:
         specifier: ^11.1.1
         version: 11.1.1
@@ -84,9 +142,6 @@ importers:
       dotenv:
         specifier: ^16.5.0
         version: 16.5.0
-      drizzle-kit:
-        specifier: ^0.31.11
-        version: 0.31.11
       eslint:
         specifier: ^9.39.4
         version: 9.39.5(jiti@2.7.0)
@@ -96,9 +151,91 @@ importers:
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
-      tsx:
-        specifier: ^4.21.0
-        version: 4.23.15
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.7
+        version: 3.2.7(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
+
+  packages/shared:
+    dependencies:
+      '@electric-sql/pglite':
+        specifier: ^0.6.1
+        version: 0.6.1
+      '@node-rs/argon2':
+        specifier: ^2.2.2
+        version: 2.2.2
+      '@radix-ui/react-label':
+        specifier: ^2.1.7
+        version: 2.1.17(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@radix-ui/react-slot':
+        specifier: ^1.2.3
+        version: 1.5.0(@types/react@19.3.3)(react@19.3.1)
+      clsx:
+        specifier: ^2.1.1
+        version: 2.1.1
+      dotenv:
+        specifier: ^16.5.0
+        version: 16.5.0
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(@electric-sql/pglite@0.6.1)(postgres@3.4.10)
+      ioredis:
+        specifier: ^5.11.1
+        version: 5.11.1
+      jose:
+        specifier: ^6.0.0
+        version: 6.2.18
+      lru-cache:
+        specifier: ^11.1.0
+        version: 11.5.4
+      lucide-react:
+        specifier: ^0.577.0
+        version: 0.577.0(react@19.3.1)
+      postgres:
+        specifier: ^3.4.5
+        version: 3.4.10
+      tailwind-merge:
+        specifier: ^3.7.2
+        version: 3.7.2
+      uuid:
+        specifier: ^11.1.1
+        version: 11.1.1
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+    devDependencies:
+      '@eslint/eslintrc':
+        specifier: ^3.3.7
+        version: 3.3.7
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+      '@types/react':
+        specifier: ^19.1.0
+        version: 19.3.3
+      '@types/react-dom':
+        specifier: ^19.1.0
+        version: 19.3.0(@types/react@19.3.3)
+      eslint:
+        specifier: ^9.39.4
+        version: 9.39.5(jiti@2.7.0)
+      eslint-config-next:
+        specifier: ^15.5.29
+        version: 15.5.29(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3)
+      next:
+        specifier: ^15.5.29
+        version: 15.5.29(@types/node@22.20.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      next-themes:
+        specifier: ^0.4.6
+        version: 0.4.6(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react:
+        specifier: ^19.1.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.1.0
+        version: 19.3.1(react@19.3.1)
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
@@ -2396,6 +2533,10 @@ packages:
   lru-cache@10.2.0:
     resolution: {integrity: sha512-2bIM8x+VAf6JT4bKAljS1qUWgMsqZRPGJS6FSahIMPVvctcNhyVp7AJu7quxOW9jwkryBReKZY5tY5JYv2n/7Q==}
     engines: {node: 14 || >=16.14}
+
+  lru-cache@11.5.4:
+    resolution: {integrity: sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw==}
+    engines: {node: 20 || >=22}
 
   lucide-react@0.577.0:
     resolution: {integrity: sha512-4LjoFv2eEPwYDPg/CUdBJQSDfPyzXCRrVW1X7jrx/trgxnxkHFjnVZINbzvzxjN70dxychOfg+FTYwBiS3pQ5A==}
@@ -5103,6 +5244,8 @@ snapshots:
   loupe@3.2.1: {}
 
   lru-cache@10.2.0: {}
+
+  lru-cache@11.5.4: {}
 
   lucide-react@0.577.0(react@19.3.1):
     dependencies:

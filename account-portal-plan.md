@@ -1,5 +1,9 @@
 # 现代 SaaS 用户账户门户（50 万级用户规模）架构与实施计划
 
+> **版本演进说明（`v1.0.0` → `v2.0.0`）**
+> - 本文 **第 1～14 节** 完整保留了项目自 V1 单应用门户演进至 `v1.0.0` 通用账户底座封板期间的第一性原理测算、数据库设计及逐阶段验收基线，便于追溯每项架构决策的演进脉络。
+> - 当前仓库已正式升级并封板为 **`v2.0.0` pnpm Monorepo 双端生产架构**（`packages/shared` + `apps/portal` + `apps/admin`）。关于双端 Monorepo 拓扑、独立管理后台、6 表 19 索引数据模型及两轮生产加固封板详情，请直接查阅本文 **[第 15 节](#15-v200-monorepo-双端架构配套后台管理系统与两轮生产加固封板说明)** 与权威根目录文档 [`README.md`](./README.md)。
+
 ## 1. 目标定位与容量第一性原理剖析
 
 本项目从零构建一个采用**现代 SaaS 后台仪表盘（Dashboard）布局**的用户账户门户，首期聚焦**最简核心登录闭环**与**轻量级账户概览及资料管理**，同时在底层数据模型、会话鉴权与缓存架构上直接具备**支撑 50 万～100 万级注册用户**的生产级水平扩展能力。
@@ -400,3 +404,61 @@ V4 不增加任何多余业务功能，聚焦将工程底座升级至**多项目
 2. **通用资料完整度权重重算**：`calculateProfileCompleteness()` 调整为纯通用字段权重（`email` 20% + `displayName` 25% + `timezone` 15% + `bio` 30% + `avatarUrl` 10% = 100%），新用户默认 60%、完善简介达 90%。
 3. **中性化演示档案与细节修正**：默认演示种子与 SMTP 注释去企业角色化，并修正基本资料卡片左侧「最后更新时间」标签显示。
 4. **封板基线**：`package.json` 与 `docs/openapi.json` 版本号统一为 `1.0.0`，全量门禁通过后由本地 Git 打标 `v1.0.0`（严格忽略 `.env.local` 与 `.data/`）。
+
+---
+
+## 15. `v2.0.0` Monorepo 双端架构、配套后台管理系统与两轮生产加固封板说明
+
+在 `v1.0.0` 通用单应用门户基础上，`v2.0.0` 将项目正式演进为面向生产级多项目复用的 **pnpm Workspace Monorepo 双端账户基础设施**，并完成配套管理后台建设与两轮全仓深度审计加固，全仓三包及双端 OpenAPI 3.1.0 契约统一封板为 **`2.0.0`**。
+
+### 15.1 pnpm Workspace Monorepo 拓扑与 `@account-system/shared` 子路径隔离
+
+仓库拆分为三包协同架构，保持零预构建开发体验与各自独立的容器部署边界：
+
+| Workspace 包 | 端口 / 产物 | 核心职责与导出边界 |
+| :--- | :--- | :--- |
+| **`@account-system/shared`** (`packages/shared`) | 内部共享核心底座（含独立 Vitest 测试套件） | 严格按运行环境实施子路径隔离：**Edge 安全子路径**（`./types`、`./utils`、`./validations`、`./auth/jwt`、`./ui`、`./styles/swiss-theme.css`）严禁 `node:` 导入，**Node 专属子路径**（`./auth/password`、`./config`、`./db/*`、`./cache`、`./http`）承载服务端原语，另提供 CJS 兼容 **`./next-config`** 共享安全头配置工厂 |
+| **`@account-system/portal`** (`apps/portal`) | `:3000` / 独立 Next.js Standalone 镜像 | C 端用户自助认证、个人工作台 `/dashboard` 与安全中心 `/dashboard/security`（13 路由 / 14 操作端点，`docs/openapi.json` `v2.0.0` + 稳定服务端出口 `src/server/sdk.ts`） |
+| **`@account-system/admin`** (`apps/admin`) | `:3001` / 独立 Next.js Standalone 镜像 | 配套运营与安全治理后台（22 路由 / 25 操作端点，`docs/openapi-admin.json` `v2.0.0` + 9 页控制台 + 稳定服务端出口 `src/server/sdk.ts`） |
+
+### 15.2 配套后台管理系统（`apps/admin`）与物理隔离治理体系
+
+1. **双端认证物理隔离**：
+   - 后台独享 `admin_users`、`admin_sessions`、`admin_audit_logs` 三张治理表与独立签名密钥 `ADMIN_JWT_SECRET`（生产预检硬拦截与 `JWT_SECRET` 相同）；
+   - JWT 严格执行双端 `aud` 隔离（门户签发并校验 `aud="portal"`，后台签发并校验 `aud="admin"` 与 `role`），会话 Cookie（`portal_session` vs `admin_session`）与语言 Cookie（`portal_locale` vs `admin_locale`）均独立配置；Docker 容器实行最小权限环境变量隔离。
+2. **三级 RBAC 与声明式导航注册表**：
+   - 支持 `super_admin`（全量治理与清理）、`admin`（门户用户全生命周期治理）、`auditor`（全局指标与双侧审计只读）三级角色；
+   - 权限矩阵统一由 `@account-system/shared/validations` 中的 `CORE_ADMIN_PERMISSIONS` 单源驱动，后端由 `createAdminAuthApiHandler` 强制鉴权，前端由 `apps/admin/src/lib/config/navigation.ts`（`permission?: AdminPermission` + `children` 动态面包屑）统一渲染侧栏与顶部面包屑。
+3. **防自锁安全不变量**：
+   - 禁止管理员通过治理接口自我降权、自我停用、重置本人密码或强制下线本人会话（`400 CANNOT_MODIFY_SELF_PRIVILEGE`），个人凭证维护统一收口至 `/api/admin/me/*`；
+   - 禁用/降权超级管理员时在事务内通过行锁 `FOR UPDATE`（按主键有序加锁防死锁）保障全站至少保留 1 名活跃 `super_admin`（`400 LAST_SUPER_ADMIN_PROTECTED`）；
+   - 禁止远程踢出本人当前会话（`400 CANNOT_REVOKE_CURRENT_SESSION`）；后台鉴权联查 `admin_sessions.revoked_at`，杜绝 Redis 重启导致已吊销令牌复活。
+4. **22 路由 / 25 端点与 9 页瑞士极简控制台**：
+   - 页面覆盖：`/login`、`/overview`（KPI + 14 日注册趋势 SVG + 安全告警与管理员操作流）、`/users`（分页检索/排序/代建/启停）、`/users/[userId]`（资料编辑/重置密码/多端强踢/审计回溯）、`/audit-logs`（全站门户审计）、`/admins`（RBAC 矩阵与账号管控）、`/admin-logs`（支持自定义扩展 `action`/`targetType` 的后台操作审计）、`/system`（DB/Redis 实时探针、6 表体量、15 项安全预检与超管分批清理）、`/profile`（本人改密与会话管控）；
+   - 跨端 Redis 联动：后台编辑/禁用/改密/强踢门户用户时，事务落库后即时清除 `{prefix}:profile:{userId}` 并批量写入 `{prefix}:revoked:{jti}` 黑名单，实现双端零延迟治理同步。
+
+### 15.3 数据模型演进（`0002` + `0003` 共 6 表 19 索引）与多副本迁移治理
+
+- **6 张核心表（全量应用层 UUIDv7 主键）**：
+  - 门户 3 表：`users`、`user_sessions`、`security_audit_logs`；
+  - 后台 3 表（迁移 `0002` 新增）：`admin_users`、`admin_sessions`、`admin_audit_logs`。
+- **19 条业务、运营与清理索引（含迁移 `0003` 补强）**：
+  - 在原有主键、唯一邮箱索引与用户会话/审计复合索引基础上，补齐 `user_sessions(expires_at)`、`admin_sessions(expires_at)`、`admin_sessions(revoked_at, expires_at)`、`security_audit_logs(status, created_at)`、`admin_audit_logs(admin_id, created_at)`、`admin_audit_logs(action, created_at)` 等运营查询与批量清理索引，全面覆盖 `EXPLAIN ANALYZE` 基准验证。
+- **多副本迁移与无锁分批清理韧性**：
+  - `migrate.ts` 引入 `withPostgresAdvisoryLock`（独立 `max: 1` PG 会话获取 `pg_advisory_lock`，防多副本并发启动迁移竞态及 `DB_POOL_MAX=1` 死锁），单条迁移置于 `db.transaction` 原子执行，并兼容 6 表存量 `db:push` 基线；
+  - `cleanup.ts` 采用两阶段分批无锁清理（`expiresAt` → `revokedAt`，每批 `<= 1000` 行，支持 `maxBatches` 截断提示 `truncated`），并由后台接口加分布式/进程互斥锁（`acquireLock`/`releaseLock`，冲突返回 `409 CLEANUP_IN_PROGRESS`）防止并发重入。
+
+### 15.4 两轮生产级安全、算法、前端与契约加固封板基线
+
+1. **核心算法与服务端安全加固**：
+   - **双桶 `lru-cache`（v11）内存安全隔离**：单机内存降级模式下拆分 Tier 1 安全关键桶（`MAX_MEMORY_SECURITY_CACHE_KEYS = 50_000`，专供 `revoked:`/`admin:revoked:`/`otp:`/`lock:`/`admin:lock:`）与 Tier 2 普通业务缓存桶（`MAX_MEMORY_CACHE_KEYS = 20_000`），彻底杜绝热点资料缓存挤出令牌黑名单与防爆破状态；
+   - **Redis Lua 双窗口加权滑动窗口限流**：统一升级登录、发码、注册与已登录改密限流算法（IP + 邮箱/主体 ID 双维度），消除固定窗口边界 2 倍突发穿透；
+   - **OTP 原子校验消费**：Redis 态通过 Lua 原子脚本、内存态通过 `mutateSecurityCacheSync` 零 `await` 同步临界区完成验证码校验、失败计数与一次性消费，彻底封堵并发 TOCTOU 重放；
+   - **边界与纵深防线**：`verifyCsrfOrigin` 升级为完整 `scheme+host+port` 校验并拦截无 `Origin` 的 `Sec-Fetch-Site: cross-site` 请求；`parseJsonBody` 强制 `TextDecoder("utf-8", { fatal: true })` 与 16KB 流式早停；`password.ts` 增加 `MAX_PASSWORD_QUEUE_LENGTH = 256` 排队上限防内存积压；`sanitizeRedirectPath` 同步校验编码前/解码后/归一化路径封堵 `/%6cogin`；`preflight.ts` 新增 `ALLOWED_ORIGINS_INVALID` 告警（全量 15 项预检规则）；双端统一复用 `@account-system/shared/next-config` 注入 CSP、`COOP`、`CORP`、`X-DNS-Prefetch-Control` 与生产条件 HSTS。
+2. **双端前端水合安全、A11y 与双语收口**：
+   - `@account-system/shared/ui` 新增水合安全的 `useClientTimeZone()`（基于 `useSyncExternalStore`）与 `<LocalizedDateTime />`，`apps/admin` 全部 8 个控制台数据页面与 `apps/portal` 的 `OverviewStatsCards` 完成时区与日期渲染水合安全改造；
+   - 门户 `Sidebar`/`Topbar` 与后台 `AdminSidebar`/`AdminTopbar` 移动端抽屉补齐打开移焦、Tab 循环焦点陷阱、关闭还焦与 `aria-expanded`；全局输入占位符对比度提升至满足 WCAG AA；
+   - 双端词典补齐 `ALLOWED_ORIGINS_INVALID`、`INVALID_ID`、`FORBIDDEN`、`SERVER_ENV_INVALID`、修正门户 `OTP_EMAIL_RATE_LIMITED` 周期文案与 `MAIL_DELIVERY_FAILED` 兜底码、门户 `getLocalizedApiError` 补齐英文态 CJK 过滤、白标化注册邮箱提示并完善后台 `CANNOT_MODIFY_SELF_PRIVILEGE` 文案。
+3. **三包自动化测试与契约封板基线**：
+   - 清理根目录无关残留第三方依赖及非 pnpm 锁文件，全仓 4 份 `package.json` 与 2 份 OpenAPI 3.1.0 契约版本号统一升至 `2.0.0`（修正 `502 MAIL_DELIVERY_FAILED`、补齐 `413 PAYLOAD_TOO_LARGE`、`Set-Cookie`/`Cache-Control`/`Retry-After` 响应头与完整错误码枚举）；
+   - 建立 **`packages/shared/tests/` + `apps/portal/tests/` + `apps/admin/tests/`** 三包独立且联动的 Vitest 自动化测试体系（覆盖共享安全/限流/双桶缓存/迁移/清理、双端 API 与 OpenAPI 契约断言、双语词典对称性与并发超管防自锁），全工作区通过 `pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build` 封板门禁。

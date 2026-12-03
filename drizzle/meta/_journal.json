@@ -15,6 +15,20 @@
       "when": 1796196274538,
       "tag": "0001_fantastic_cobalt_man",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796259074249,
+      "tag": "0002_fuzzy_snowbird",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796264017021,
+      "tag": "0003_striped_retro_girl",
+      "breakpoints": true
     }
   ]
 }

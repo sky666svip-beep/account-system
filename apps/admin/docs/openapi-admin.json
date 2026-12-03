@@ -1,0 +1,1594 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Account Admin Console API",
+    "version": "2.0.0",
+    "description": "配套后台管理系统（@account-system/admin v2.0.0）REST API 契约。采用独立 ADMIN_JWT_SECRET、强制受众 aud=\"admin\"、独立 HttpOnly Cookie（admin_session）、admin_sessions 会话存在性与吊销强校验及集中式 CORE_ADMIN_PERMISSIONS 三级 RBAC（super_admin / admin / auditor）权限模型；登录与自主改密均受双维度加权滑动窗口限流保护；鉴权失败返回 401 时立即下发 Max-Age=0 清除失效 Cookie；对 C 端用户的状态停用、资料修改、密码重置与强踢会话采用单事务收口并实时联动门户 Redis 缓存与黑名单；清理任务受原子分布式互斥锁保护。所有接口响应统一附带 X-Request-Id 与 Cache-Control: no-store。"
+  },
+  "servers": [
+    {
+      "url": "http://localhost:3001",
+      "description": "管理后台本地开发/生产验证实例"
+    }
+  ],
+  "tags": [
+    { "name": "Health", "description": "容器健康探针与依赖延迟可观测性" },
+    { "name": "AdminAuth", "description": "独立管理员登录、登出与个人中心会话/改密" },
+    { "name": "Overview", "description": "运营总览核心指标、14 日趋势与实时告警" },
+    { "name": "Users", "description": "C 端门户用户全生命周期管控与跨端实时治理" },
+    { "name": "AuditLogs", "description": "全站用户安全审计日志与管理员操作审计日志" },
+    { "name": "Admins", "description": "管理员账号管理与防自锁不变量（super_admin 专属写操作）" },
+    { "name": "System", "description": "系统健康监控、表体量统计、基线预检与历史数据分批清理" }
+  ],
+  "paths": {
+    "/api/health": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "系统健康探针",
+        "responses": {
+          "200": {
+            "description": "所有核心依赖正常",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthStatus" } } }
+          },
+          "503": {
+            "description": "至少一个核心依赖异常",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthStatus" } } }
+          }
+        }
+      }
+    },
+    "/api/admin/auth/login": {
+      "post": {
+        "tags": ["AdminAuth"],
+        "summary": "管理员邮箱密码登录",
+        "description": "受 IP（15 次/60s）与邮箱（5 次/300s）双维度滑动窗口限流保护，未知邮箱执行常量时间防枚举校验，登录成功下发 admin_session HttpOnly Cookie。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email", "maxLength": 255 },
+                  "password": { "type": "string", "minLength": 6, "maxLength": 128 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "登录成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Set-Cookie": { "$ref": "#/components/headers/Set-Cookie" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminProfileEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/LoginUnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" }
+        }
+      }
+    },
+    "/api/admin/auth/logout": {
+      "post": {
+        "tags": ["AdminAuth"],
+        "summary": "管理员退出登录",
+        "description": "将当前管理员 JWT jti 写入 admin:revoked 黑名单、标记会话吊销（审计容错非阻断）并强制清除 admin_session Cookie。",
+        "responses": {
+          "200": {
+            "description": "登出成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Set-Cookie": { "$ref": "#/components/headers/Set-Cookie" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminLogoutEnvelope" } } }
+          },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/me": {
+      "get": {
+        "tags": ["AdminAuth"],
+        "summary": "获取当前登录管理员信息",
+        "security": [{ "AdminSessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "返回当前管理员资料",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminProfileEnvelope" } } }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" }
+        }
+      }
+    },
+    "/api/admin/me/change-password": {
+      "post": {
+        "tags": ["AdminAuth"],
+        "summary": "管理员自主修改密码",
+        "description": "前置 IP（20 次/60s）与管理员主体（5 次/300s）双维度滑动窗口限流；校验旧密码后单事务递增 sessionVersion、吊销历史会话并登记新会话，重签当前端 admin_session Cookie。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["currentPassword", "newPassword", "confirmPassword"],
+                "properties": {
+                  "currentPassword": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "newPassword": { "type": "string", "minLength": 8, "maxLength": 64 },
+                  "confirmPassword": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "密码修改成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Set-Cookie": { "$ref": "#/components/headers/Set-Cookie" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminChangePasswordEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" }
+        }
+      }
+    },
+    "/api/admin/me/sessions": {
+      "get": {
+        "tags": ["AdminAuth"],
+        "summary": "获取当前管理员的活跃会话列表",
+        "security": [{ "AdminSessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "返回当前管理员活跃会话列表",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminSessionsEnvelope" } } }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" }
+        }
+      }
+    },
+    "/api/admin/me/sessions/{sessionId}": {
+      "delete": {
+        "tags": ["AdminAuth"],
+        "summary": "下线当前管理员自身的单条非当前后台会话",
+        "description": "使用统一 UUID 校验（非法返回 400 INVALID_ID），禁止下线当前正在使用的会话（返回 400 CANNOT_REVOKE_CURRENT_SESSION）。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "会话下线成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevokeSingleSessionEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/overview": {
+      "get": {
+        "tags": ["Overview"],
+        "summary": "获取后台运营总览指标与近 14 日注册趋势（overview:read）",
+        "description": "支持 20 秒 Redis 短缓存，PostgreSQL 模式优先读取 pg_class.reltuples 避免 50 万级大表全表扫描。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "返回运营总览聚合指标",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminDashboardOverviewEnvelope" } } }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/users": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "分页检索门户用户列表（users:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "search", "in": "query", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "active", "disabled"], "default": "all" } },
+          { "name": "sortBy", "in": "query", "schema": { "type": "string", "enum": ["createdAt", "lastLoginAt", "loginCount"], "default": "createdAt" } },
+          { "name": "sortOrder", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"], "default": "desc" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回用户分页列表",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminUserListEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      },
+      "post": {
+        "tags": ["Users"],
+        "summary": "后台代建门户用户（users:write）",
+        "description": "支持企业与自定义邮箱域名，邮箱冲突返回 409 EMAIL_ALREADY_EXISTS。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "displayName", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email", "maxLength": 255 },
+                  "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "password": { "type": "string", "minLength": 8, "maxLength": 64 },
+                  "timezone": { "type": "string", "minLength": 1, "maxLength": 64, "default": "Asia/Shanghai" },
+                  "bio": { "type": "string", "maxLength": 280, "default": "" },
+                  "status": { "type": "string", "enum": ["active", "disabled"], "default": "active" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "创建用户成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminUserCreatedEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "409": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/users/{userId}": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "获取单个门户用户完整详情（users:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "userId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回门户用户完整详情、活跃会话与最近安全日志",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminUserDetailEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      },
+      "patch": {
+        "tags": ["Users"],
+        "summary": "后台编辑门户用户基本资料（users:write）",
+        "description": "写库成功后立即删除门户用户资料缓存并写入管理员操作审计。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "userId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["displayName", "timezone"],
+                "properties": {
+                  "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "bio": { "type": "string", "maxLength": 280 },
+                  "avatarUrl": {
+                    "type": ["string", "null"],
+                    "maxLength": 512,
+                    "description": "允许合法 http/https 链接、空串或 null"
+                  },
+                  "reason": { "type": "string", "maxLength": 200 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "用户资料更新成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminUserProfileUpdatedEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/users/{userId}/status": {
+      "patch": {
+        "tags": ["Users"],
+        "summary": "后台启用或禁用门户用户（users:write）",
+        "description": "禁用时单事务递增 session_version 并吊销全部 user_sessions，提交后写入门户黑名单、删除门户资料缓存并落盘双侧审计。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "userId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                  "status": { "type": "string", "enum": ["active", "disabled"] },
+                  "reason": { "type": "string", "maxLength": 200 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "用户状态调整成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminUpdateUserStatusEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/users/{userId}/reset-password": {
+      "post": {
+        "tags": ["Users"],
+        "summary": "后台重置门户用户登录密码并强制全端下线（users:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "userId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["newPassword"],
+                "properties": {
+                  "newPassword": { "type": "string", "minLength": 8, "maxLength": 64 },
+                  "reason": { "type": "string", "maxLength": 200 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "密码重置成功并强制全端下线",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminResetPasswordEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/users/{userId}/sessions/{sessionId}": {
+      "delete": {
+        "tags": ["Users"],
+        "summary": "后台强踢门户用户单条活跃会话（users:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "userId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "单条会话强踢成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevokeSingleSessionEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/users/{userId}/sessions/revoke-all": {
+      "post": {
+        "tags": ["Users"],
+        "summary": "后台强踢门户用户全端活跃会话（users:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "userId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "全端会话强制下线成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevokeAllSessionsEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/audit-logs": {
+      "get": {
+        "tags": ["AuditLogs"],
+        "summary": "分页检索全站用户安全审计日志（audit:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "search", "in": "query", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "userId", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "category", "in": "query", "schema": { "type": "string", "enum": ["all", "auth", "password", "account"], "default": "all" } },
+          {
+            "name": "eventType",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "login_success",
+                "login_failed",
+                "logout",
+                "register",
+                "password_changed",
+                "password_reset",
+                "profile_updated",
+                "session_revoked",
+                "other_sessions_revoked"
+              ]
+            }
+          },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "success", "failure"], "default": "all" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回全站用户安全审计日志分页列表",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminGlobalSecurityLogListEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/admins": {
+      "get": {
+        "tags": ["Admins"],
+        "summary": "分页查询管理员账号列表（admins:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "search", "in": "query", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "role", "in": "query", "schema": { "type": "string", "enum": ["all", "super_admin", "admin", "auditor"], "default": "all" } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "active", "disabled"], "default": "all" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回管理员账号分页列表",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminAccountListEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      },
+      "post": {
+        "tags": ["Admins"],
+        "summary": "创建管理员账号（admins:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "displayName", "password", "role"],
+                "properties": {
+                  "email": { "type": "string", "format": "email", "maxLength": 255 },
+                  "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "password": { "type": "string", "minLength": 8, "maxLength": 64 },
+                  "role": { "type": "string", "enum": ["super_admin", "admin", "auditor"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "创建管理员成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminAccountItemEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "409": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/admins/{adminId}": {
+      "patch": {
+        "tags": ["Admins"],
+        "summary": "更新管理员账号信息/角色/状态（admins:write）",
+        "description": "严禁自我禁用、自我降权或经此接口重置自身密码（400 CANNOT_MODIFY_SELF_PRIVILEGE），事务内行锁保护最后一位活跃 super_admin（400 LAST_SUPER_ADMIN_PROTECTED），并校验并发场景下操作者仍为活跃超管（失活返回 403 FORBIDDEN）。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "adminId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "minProperties": 1,
+                "properties": {
+                  "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "role": { "type": "string", "enum": ["super_admin", "admin", "auditor"] },
+                  "status": { "type": "string", "enum": ["active", "disabled"] },
+                  "password": { "type": "string", "minLength": 8, "maxLength": 64 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新管理员信息成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminAccountItemEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/admins/{adminId}/reset-password": {
+      "post": {
+        "tags": ["Admins"],
+        "summary": "重置指定管理员密码并强制踢下线其全部后台会话（admins:write）",
+        "description": "严禁重置自身密码（400 CANNOT_MODIFY_SELF_PRIVILEGE，引导走 /api/admin/me/change-password）。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "adminId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["newPassword"],
+                "properties": {
+                  "newPassword": { "type": "string", "minLength": 8, "maxLength": 64 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "管理员密码重置成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminResetPasswordEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/admins/{adminId}/revoke-sessions": {
+      "post": {
+        "tags": ["Admins"],
+        "summary": "强制下线指定管理员的全部后台会话（admins:write）",
+        "description": "严禁强踢自身全部会话（400 CANNOT_MODIFY_SELF_PRIVILEGE，引导走 /api/admin/me/sessions）。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "adminId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "管理员全端会话强制下线成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevokeAllSessionsEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/admin-logs": {
+      "get": {
+        "tags": ["AuditLogs"],
+        "summary": "分页检索管理员操作审计日志（audit:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "search", "in": "query", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "adminId", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          {
+            "name": "action",
+            "in": "query",
+            "description": "内置管理员审计动作或下游自定义合规业务动作标识（^[a-z0-9_.:-]{1,64}$）",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "admin_login_success",
+                    "admin_login_failed",
+                    "admin_logout",
+                    "admin_password_changed",
+                    "user_created",
+                    "user_status_updated",
+                    "user_profile_updated",
+                    "user_sessions_revoked",
+                    "user_session_revoked",
+                    "user_password_reset",
+                    "admin_created",
+                    "admin_updated",
+                    "admin_status_updated",
+                    "admin_password_reset",
+                    "admin_session_revoked",
+                    "admin_sessions_revoked",
+                    "system_cleanup_triggered"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_.:-]{1,64}$"
+                }
+              ]
+            }
+          },
+          {
+            "name": "targetType",
+            "in": "query",
+            "description": "内置目标实体类型或下游自定义业务实体标识（^[a-z0-9_.:-]{1,32}$）",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": ["user", "user_session", "admin", "admin_session", "system"]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_.:-]{1,32}$",
+                  "maxLength": 32
+                }
+              ]
+            }
+          },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "success", "failure"], "default": "all" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回管理员操作审计日志分页列表",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminAuditLogListEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/system": {
+      "get": {
+        "tags": ["System"],
+        "summary": "获取系统运行监控、6 表统计、基线预检与脱敏配置（system:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "返回系统状态与运维护栏总览",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminSystemStatusEnvelope" } } }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/system/cleanup": {
+      "post": {
+        "tags": ["System"],
+        "summary": "手动触发历史过期会话与超期审计日志分批无锁清理（system:write）",
+        "description": "默认限制单表 maxBatches=20 防范 HTTP 超时，并复用共享原子分布式互斥锁防范并发重入（冲突返回 409 CLEANUP_IN_PROGRESS）。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "sessionRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
+                  "auditLogRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
+                  "adminAuditLogRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
+                  "batchSize": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                  "maxBatches": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "历史数据分批清理执行结果",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminCleanupEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "409": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "AdminSessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "admin_session",
+        "description": "独立 HttpOnly 管理员会话 Cookie（默认 admin_session，可通过 ADMIN_SESSION_COOKIE_NAME 隔离）。"
+      }
+    },
+    "headers": {
+      "X-Request-Id": {
+        "description": "全链路请求追踪标识（透传上游合法 X-Request-Id 或由服务端自动生成 UUID）",
+        "schema": { "type": "string" }
+      },
+      "Cache-Control": {
+        "description": "禁止浏览器与代理缓存敏感鉴权或管理响应",
+        "schema": { "type": "string", "const": "no-store" }
+      },
+      "Set-Cookie": {
+        "description": "写入或清除独立管理员 HttpOnly 会话 Cookie（admin_session；登出及携带失效会话 Cookie 触发 401 时下发 Max-Age=0）",
+        "schema": { "type": "string" }
+      },
+      "Retry-After": {
+        "description": "触发双维度滑动窗口限流（429 RATE_LIMITED）后的建议等待秒数",
+        "schema": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "responses": {
+      "ApiError": {
+        "description": "统一错误响应（ok: false, error: { code, message, fieldErrors? }）",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      },
+      "UnauthorizedError": {
+        "description": "未认证或管理员会话已失效（401 UNAUTHORIZED）；若请求携带了无效 admin_session Cookie，服务端立即通过 Set-Cookie 下发 Max-Age=0 清除 Cookie",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Set-Cookie": { "$ref": "#/components/headers/Set-Cookie" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      },
+      "LoginUnauthorizedError": {
+        "description": "管理员邮箱或密码校验失败（401 INVALID_CREDENTIALS，不修改现有 Cookie）",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      },
+      "PayloadTooLargeError": {
+        "description": "请求体超过单次 JSON 大小上限 16KB（413 PAYLOAD_TOO_LARGE）",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      },
+      "RateLimitedError": {
+        "description": "请求触发双维度加权滑动窗口限流（429 RATE_LIMITED），附带 Retry-After 响应头",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Retry-After": { "$ref": "#/components/headers/Retry-After" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "AdminApiErrorCode": {
+        "type": "string",
+        "description": "管理后台后端与 API 边界全量真实错误码枚举",
+        "enum": [
+          "VALIDATION_ERROR",
+          "INVALID_JSON",
+          "INVALID_ID",
+          "PAYLOAD_TOO_LARGE",
+          "INVALID_CREDENTIALS",
+          "INVALID_CURRENT_PASSWORD",
+          "UNAUTHORIZED",
+          "FORBIDDEN",
+          "CSRF_FORBIDDEN",
+          "ADMIN_DISABLED",
+          "USER_NOT_FOUND",
+          "ADMIN_NOT_FOUND",
+          "SESSION_NOT_FOUND",
+          "EMAIL_ALREADY_EXISTS",
+          "CANNOT_MODIFY_SELF_PRIVILEGE",
+          "LAST_SUPER_ADMIN_PROTECTED",
+          "CANNOT_REVOKE_CURRENT_SESSION",
+          "CLEANUP_IN_PROGRESS",
+          "RATE_LIMITED",
+          "LOGIN_UPDATE_FAILED",
+          "PASSWORD_CHANGE_FAILED",
+          "INTERNAL_ERROR"
+        ]
+      },
+      "ApiError": {
+        "type": "object",
+        "required": ["ok", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "$ref": "#/components/schemas/AdminApiErrorCode" },
+              "message": { "type": "string" },
+              "fieldErrors": { "type": "object", "additionalProperties": { "type": "string" } }
+            }
+          }
+        }
+      },
+      "HealthStatus": {
+        "type": "object",
+        "required": ["status", "db", "redis", "mode", "latencyMs", "uptimeSeconds", "timestamp"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ok", "degraded"] },
+          "db": { "type": "string", "enum": ["up", "down"] },
+          "redis": { "type": "string", "enum": ["up", "down"] },
+          "mode": {
+            "type": "object",
+            "required": ["db", "redis"],
+            "properties": {
+              "db": { "type": "string", "enum": ["postgres", "pglite"] },
+              "redis": { "type": "string", "enum": ["redis", "memory"] }
+            }
+          },
+          "latencyMs": {
+            "type": "object",
+            "required": ["db", "redis"],
+            "properties": {
+              "db": { "type": "number" },
+              "redis": { "type": "number" }
+            }
+          },
+          "uptimeSeconds": { "type": "integer" },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminProfile": {
+        "type": "object",
+        "required": ["id", "email", "displayName", "role", "status", "sessionVersion", "loginCount", "lastLoginAt", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "email": { "type": "string", "format": "email" },
+          "displayName": { "type": "string" },
+          "role": { "type": "string", "enum": ["super_admin", "admin", "auditor"] },
+          "status": { "type": "string", "enum": ["active", "disabled"] },
+          "sessionVersion": { "type": "integer" },
+          "loginCount": { "type": "integer" },
+          "lastLoginAt": { "type": ["string", "null"], "format": "date-time" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminAccountListItem": {
+        "allOf": [
+          { "$ref": "#/components/schemas/AdminProfile" },
+          {
+            "type": "object",
+            "required": ["activeSessionCount"],
+            "properties": {
+              "activeSessionCount": { "type": "integer", "minimum": 0 }
+            }
+          }
+        ]
+      },
+      "AdminSessionItem": {
+        "type": "object",
+        "required": ["id", "adminId", "deviceLabel", "deviceType", "ipAddress", "createdAt", "lastActiveAt", "expiresAt", "isCurrent"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "adminId": { "type": "string", "format": "uuid" },
+          "deviceLabel": { "type": "string" },
+          "deviceType": { "type": "string", "enum": ["desktop", "mobile", "tablet", "unknown"] },
+          "ipAddress": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "lastActiveAt": { "type": "string", "format": "date-time" },
+          "expiresAt": { "type": "string", "format": "date-time" },
+          "isCurrent": { "type": "boolean" }
+        }
+      },
+      "AccountProfileWithVersion": {
+        "type": "object",
+        "required": ["id", "email", "displayName", "avatarUrl", "bio", "timezone", "status", "sessionVersion", "loginCount", "lastLoginAt", "createdAt", "updatedAt", "profileCompleteness"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "email": { "type": "string", "format": "email" },
+          "displayName": { "type": "string" },
+          "avatarUrl": { "type": ["string", "null"] },
+          "bio": { "type": "string" },
+          "timezone": { "type": "string" },
+          "status": { "type": "string", "enum": ["active", "disabled"] },
+          "sessionVersion": { "type": "integer" },
+          "loginCount": { "type": "integer" },
+          "lastLoginAt": { "type": ["string", "null"], "format": "date-time" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "profileCompleteness": { "type": "integer", "minimum": 0, "maximum": 100 }
+        }
+      },
+      "AdminUserListItem": {
+        "type": "object",
+        "required": ["id", "email", "displayName", "avatarUrl", "timezone", "status", "sessionVersion", "loginCount", "activeSessionCount", "lastLoginAt", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "email": { "type": "string", "format": "email" },
+          "displayName": { "type": "string" },
+          "avatarUrl": { "type": ["string", "null"] },
+          "timezone": { "type": "string" },
+          "status": { "type": "string", "enum": ["active", "disabled"] },
+          "sessionVersion": { "type": "integer" },
+          "loginCount": { "type": "integer" },
+          "activeSessionCount": { "type": "integer", "minimum": 0 },
+          "lastLoginAt": { "type": ["string", "null"], "format": "date-time" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ActiveSessionItem": {
+        "type": "object",
+        "required": ["id", "deviceLabel", "deviceType", "ipAddress", "createdAt", "lastActiveAt", "expiresAt", "isCurrent"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "deviceLabel": { "type": "string" },
+          "deviceType": { "type": "string", "enum": ["desktop", "mobile", "tablet", "unknown"] },
+          "ipAddress": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "lastActiveAt": { "type": "string", "format": "date-time" },
+          "expiresAt": { "type": "string", "format": "date-time" },
+          "isCurrent": { "type": "boolean" }
+        }
+      },
+      "AuditLogItem": {
+        "type": "object",
+        "required": ["id", "eventType", "eventLabel", "status", "ipAddress", "deviceLabel", "detail", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "eventType": {
+            "type": "string",
+            "enum": [
+              "login_success",
+              "login_failed",
+              "logout",
+              "register",
+              "password_changed",
+              "password_reset",
+              "profile_updated",
+              "session_revoked",
+              "other_sessions_revoked"
+            ]
+          },
+          "eventLabel": { "type": "string" },
+          "status": { "type": "string", "enum": ["success", "failure"] },
+          "ipAddress": { "type": "string" },
+          "deviceLabel": { "type": "string" },
+          "detail": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminGlobalSecurityLogItem": {
+        "type": "object",
+        "required": ["id", "userId", "userEmail", "userDisplayName", "eventType", "eventLabel", "status", "ipAddress", "deviceLabel", "detail", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "userId": { "type": "string", "format": "uuid" },
+          "userEmail": { "type": "string" },
+          "userDisplayName": { "type": "string" },
+          "eventType": {
+            "type": "string",
+            "enum": [
+              "login_success",
+              "login_failed",
+              "logout",
+              "register",
+              "password_changed",
+              "password_reset",
+              "profile_updated",
+              "session_revoked",
+              "other_sessions_revoked"
+            ]
+          },
+          "eventLabel": { "type": "string" },
+          "status": { "type": "string", "enum": ["success", "failure"] },
+          "ipAddress": { "type": "string" },
+          "deviceLabel": { "type": "string" },
+          "detail": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminAuditLogItem": {
+        "type": "object",
+        "required": ["id", "adminId", "adminEmail", "adminDisplayName", "action", "actionLabel", "targetType", "targetId", "status", "ipAddress", "deviceLabel", "detail", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "adminId": { "type": "string", "format": "uuid" },
+          "adminEmail": { "type": "string" },
+          "adminDisplayName": { "type": "string" },
+          "action": { "type": "string" },
+          "actionLabel": { "type": "string" },
+          "targetType": { "type": "string" },
+          "targetId": { "type": "string" },
+          "status": { "type": "string", "enum": ["success", "failure"] },
+          "ipAddress": { "type": "string" },
+          "deviceLabel": { "type": "string" },
+          "detail": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminRegistrationTrendPoint": {
+        "type": "object",
+        "required": ["date", "count"],
+        "properties": {
+          "date": { "type": "string", "format": "date" },
+          "count": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "AdminTableStats": {
+        "type": "object",
+        "required": ["users", "userSessions", "activeUserSessions", "securityAuditLogs", "adminUsers", "adminSessions", "activeAdminSessions", "adminAuditLogs"],
+        "properties": {
+          "users": { "type": "integer" },
+          "userSessions": { "type": "integer" },
+          "activeUserSessions": { "type": "integer" },
+          "securityAuditLogs": { "type": "integer" },
+          "adminUsers": { "type": "integer" },
+          "adminSessions": { "type": "integer" },
+          "activeAdminSessions": { "type": "integer" },
+          "adminAuditLogs": { "type": "integer" }
+        }
+      },
+      "AdminPreflightIssue": {
+        "type": "object",
+        "required": ["code", "field", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "field": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      },
+      "AdminPreflightSummary": {
+        "type": "object",
+        "required": ["ok", "isProduction", "errorCount", "warningCount", "errors", "warnings", "checkedAt"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "isProduction": { "type": "boolean" },
+          "errorCount": { "type": "integer" },
+          "warningCount": { "type": "integer" },
+          "errors": { "type": "array", "items": { "$ref": "#/components/schemas/AdminPreflightIssue" } },
+          "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/AdminPreflightIssue" } },
+          "checkedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CleanupResult": {
+        "type": "object",
+        "required": [
+          "mode",
+          "deletedSessions",
+          "deletedAuditLogs",
+          "deletedAdminSessions",
+          "deletedAdminAuditLogs",
+          "sessionBatches",
+          "auditLogBatches",
+          "adminSessionBatches",
+          "adminAuditLogBatches",
+          "truncated",
+          "sessionCutoff",
+          "auditCutoff",
+          "adminAuditCutoff"
+        ],
+        "properties": {
+          "mode": { "type": "string", "enum": ["postgres", "pglite"] },
+          "deletedSessions": { "type": "integer" },
+          "deletedAuditLogs": { "type": "integer" },
+          "deletedAdminSessions": { "type": "integer" },
+          "deletedAdminAuditLogs": { "type": "integer" },
+          "sessionBatches": { "type": "integer" },
+          "auditLogBatches": { "type": "integer" },
+          "adminSessionBatches": { "type": "integer" },
+          "adminAuditLogBatches": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "sessionCutoff": { "type": "string", "format": "date-time" },
+          "auditCutoff": { "type": "string", "format": "date-time" },
+          "adminAuditCutoff": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminProfileEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["admin"],
+            "properties": { "admin": { "$ref": "#/components/schemas/AdminProfile" } }
+          }
+        }
+      },
+      "AdminLogoutEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["loggedOut"],
+            "properties": { "loggedOut": { "type": "boolean", "const": true } }
+          }
+        }
+      },
+      "AdminChangePasswordEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["changed", "message"],
+            "properties": {
+              "changed": { "type": "boolean", "const": true },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "AdminSessionsEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["sessions", "totalActive", "sessionVersion"],
+            "properties": {
+              "sessions": { "type": "array", "items": { "$ref": "#/components/schemas/AdminSessionItem" } },
+              "totalActive": { "type": "integer" },
+              "sessionVersion": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "RevokeSingleSessionEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["revokedId", "message"],
+            "properties": {
+              "revokedId": { "type": "string", "format": "uuid" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "RevokeAllSessionsEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["revokedCount", "sessionVersion", "message"],
+            "properties": {
+              "revokedCount": { "type": "integer" },
+              "sessionVersion": { "type": "integer" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "AdminDashboardOverviewEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": [
+              "totalUsers",
+              "activeUsers",
+              "disabledUsers",
+              "newUsersToday",
+              "newUsersLast7Days",
+              "activeSessionsCount",
+              "failedLogins24h",
+              "totalAdmins",
+              "registrationTrend",
+              "recentSecurityAlerts",
+              "recentAdminActions"
+            ],
+            "properties": {
+              "totalUsers": { "type": "integer" },
+              "activeUsers": { "type": "integer" },
+              "disabledUsers": { "type": "integer" },
+              "newUsersToday": { "type": "integer" },
+              "newUsersLast7Days": { "type": "integer" },
+              "activeSessionsCount": { "type": "integer" },
+              "failedLogins24h": { "type": "integer" },
+              "totalAdmins": { "type": "integer" },
+              "registrationTrend": { "type": "array", "items": { "$ref": "#/components/schemas/AdminRegistrationTrendPoint" } },
+              "recentSecurityAlerts": { "type": "array", "items": { "$ref": "#/components/schemas/AdminGlobalSecurityLogItem" } },
+              "recentAdminActions": { "type": "array", "items": { "$ref": "#/components/schemas/AdminAuditLogItem" } }
+            }
+          }
+        }
+      },
+      "AdminUserListEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["users", "total", "limit", "offset", "hasMore"],
+            "properties": {
+              "users": { "type": "array", "items": { "$ref": "#/components/schemas/AdminUserListItem" } },
+              "total": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "hasMore": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "AdminUserCreatedEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["user"],
+            "properties": { "user": { "$ref": "#/components/schemas/AdminUserListItem" } }
+          }
+        }
+      },
+      "AdminUserDetailEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["user", "activeSessions", "recentAuditLogs"],
+            "properties": {
+              "user": { "$ref": "#/components/schemas/AccountProfileWithVersion" },
+              "activeSessions": { "type": "array", "items": { "$ref": "#/components/schemas/ActiveSessionItem" } },
+              "recentAuditLogs": { "type": "array", "items": { "$ref": "#/components/schemas/AuditLogItem" } }
+            }
+          }
+        }
+      },
+      "AdminUserProfileUpdatedEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["user"],
+            "properties": { "user": { "$ref": "#/components/schemas/AccountProfileWithVersion" } }
+          }
+        }
+      },
+      "AdminUpdateUserStatusEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["user", "revokedSessionsCount"],
+            "properties": {
+              "user": { "$ref": "#/components/schemas/AccountProfileWithVersion" },
+              "revokedSessionsCount": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "AdminResetPasswordEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["reset", "revokedSessionsCount", "message"],
+            "properties": {
+              "reset": { "type": "boolean", "const": true },
+              "revokedSessionsCount": { "type": "integer" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "AdminGlobalSecurityLogListEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["logs", "total", "limit", "offset", "hasMore"],
+            "properties": {
+              "logs": { "type": "array", "items": { "$ref": "#/components/schemas/AdminGlobalSecurityLogItem" } },
+              "total": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "hasMore": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "AdminAccountListEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["admins", "total", "limit", "offset", "hasMore"],
+            "properties": {
+              "admins": { "type": "array", "items": { "$ref": "#/components/schemas/AdminAccountListItem" } },
+              "total": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "hasMore": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "AdminAccountItemEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["admin"],
+            "properties": { "admin": { "$ref": "#/components/schemas/AdminAccountListItem" } }
+          }
+        }
+      },
+      "AdminAuditLogListEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["logs", "total", "limit", "offset", "hasMore"],
+            "properties": {
+              "logs": { "type": "array", "items": { "$ref": "#/components/schemas/AdminAuditLogItem" } },
+              "total": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "hasMore": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "AdminSystemStatusEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["health", "tables", "preflight", "runtime"],
+            "properties": {
+              "health": { "$ref": "#/components/schemas/HealthStatus" },
+              "tables": { "$ref": "#/components/schemas/AdminTableStats" },
+              "preflight": { "$ref": "#/components/schemas/AdminPreflightSummary" },
+              "runtime": {
+                "type": "object",
+                "required": [
+                  "nodeVersion",
+                  "nodeEnv",
+                  "uptimeSeconds",
+                  "cacheKeyPrefix",
+                  "sessionRetentionDays",
+                  "auditLogRetentionDays",
+                  "adminAuditLogRetentionDays"
+                ],
+                "properties": {
+                  "nodeVersion": { "type": "string" },
+                  "nodeEnv": { "type": "string" },
+                  "uptimeSeconds": { "type": "integer" },
+                  "cacheKeyPrefix": { "type": "string" },
+                  "sessionRetentionDays": { "type": "integer" },
+                  "auditLogRetentionDays": { "type": "integer" },
+                  "adminAuditLogRetentionDays": { "type": "integer" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "AdminCleanupEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["result", "message"],
+            "properties": {
+              "result": { "$ref": "#/components/schemas/CleanupResult" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

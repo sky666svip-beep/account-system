@@ -5,67 +5,178 @@ import path from "node:path";
 
 const HELP_TEXT = `用法：pnpm project:init -- [选项]
 
-一键为下游衍生项目生成隔离的环境变量配置（自动生成 48 字节高熵 JWT_SECRET）。
+一键为下游衍生项目生成同机零冲突的双端（门户 + 管理后台）隔离环境变量配置：
+自动生成独立 48 字节高熵 JWT 密钥对（JWT_SECRET / ADMIN_JWT_SECRET）、随机数据库密码与初始超管密码，
+并基于 --prefix 自动衍生 COMPOSE_PROJECT_NAME、默认库名与双端语言 Cookie 名。
 
-选项：
-  --name <中文名>             应用中文品牌名（默认：账户门户）
-  --name-en <英文名>          应用英文品牌名（默认：Account Portal）
-  --code <标识码>             工作区等宽标识码（默认：ACCOUNT PORTAL）
-  --tagline <中文副标题>      中文副标题（可选）
-  --tagline-en <英文副标题>   英文副标题（可选）
-  --cookie <名称>             会话 Cookie 名（默认：portal_session）
-  --prefix <前缀>             Redis 缓存键前缀（默认：acct）
-  --locale-cookie <名称>      语言偏好 Cookie 名（默认：portal_locale）
-  --db-url <连接串>           PostgreSQL 连接地址（可选占位）
-  --redis-url <连接串>        Redis 连接地址（默认：redis://127.0.0.1:6379）
-  --out <路径>                输出文件路径（默认：.env.local）
-  --dry-run                   仅打印生成内容，不写入磁盘
-  --force                     允许覆盖已存在的输出文件
-  -h, --help                  显示帮助信息
+门户选项：
+  --name <中文名>               门户中文品牌名（默认：账户门户）
+  --name-en <英文名>            门户英文品牌名（默认：Account Portal）
+  --code <标识码>               门户等宽标识码（默认：ACCOUNT PORTAL）
+  --tagline <中文副标题>        门户中文副标题（可选）
+  --tagline-en <英文副标题>     门户英文副标题（可选）
+  --cookie <名称>               门户会话 Cookie 名（默认：portal_session）
+  --locale-cookie <名称>        门户语言偏好 Cookie 名（传入 --prefix 时自动衍生 \${prefix}_locale）
+
+管理后台选项（可选，未传时基于门户参数与 --prefix 自动安全衍生）：
+  --admin-name <中文名>         后台中文品牌名（默认：账户管理后台，或基于 --name 衍生）
+  --admin-name-en <英文名>      后台英文品牌名（默认：Account Admin，或基于 --name-en 衍生）
+  --admin-code <标识码>         后台等宽标识码（默认：ADMIN CONSOLE，或基于 --code 衍生）
+  --admin-cookie <名称>         后台会话 Cookie 名（默认：admin_session，或基于 --cookie 衍生）
+  --admin-locale-cookie <名称>  后台语言偏好 Cookie 名（传入 --prefix 时自动衍生 \${prefix}_admin_locale）
+  --admin-email <邮箱>          初始超级管理员邮箱（默认：admin@example.com）
+
+共享基础设施与输出选项：
+  --prefix <前缀>               Redis 共享前缀，同时衍生 COMPOSE_PROJECT_NAME 与默认库名（默认：acct）
+  --db-name <库名>              PostgreSQL 数据库名（默认随 --prefix 衍生 \${prefix}_account）
+  --portal-port <端口>          门户宿主机映射端口（默认：3000）
+  --admin-port <端口>           后台宿主机映射端口（默认：3001）
+  --db-url <连接串>             PostgreSQL 连接地址（可选；未传时按随机密码与 --db-name 自动拼装）
+  --redis-url <连接串>          Redis 连接地址（默认：redis://127.0.0.1:6379）
+  --out <路径>                  输出文件路径（默认：.env.local）
+  --dry-run                     仅打印生成内容，不写入磁盘
+  --force                       允许覆盖已存在的输出文件
+  -h, --help                    显示帮助信息
 
 示例：
-  pnpm project:init -- --dry-run --name="星云门户" --name-en="Nebula Portal" --code="NEBULA" --cookie="nebula_session" --prefix="nebula"
+  pnpm project:init -- --dry-run --name="星云账户" --code="NEBULA" --cookie="nebula_session" --prefix="nebula"
+  pnpm project:init -- --dry-run --name="星云账户" --code="NEBULA" --cookie="nebula_session" --prefix="nebula" --portal-port=4000 --admin-port=4001 --admin-email="ops@example.com"
 `;
 
 const IDENTIFIER_REGEX = /^[a-zA-Z0-9_-]{2,64}$/;
+const DB_NAME_REGEX = /^[a-zA-Z0-9_][a-zA-Z0-9_-]{1,62}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PORT_REGEX = /^\d+$/;
+
+const VALUE_KEY_MAP = {
+  "--name": "name",
+  "--name-en": "nameEn",
+  "--code": "code",
+  "--tagline": "tagline",
+  "--tagline-en": "taglineEn",
+  "--cookie": "cookie",
+  "--prefix": "prefix",
+  "--locale-cookie": "localeCookie",
+  "--admin-name": "adminName",
+  "--admin-name-en": "adminNameEn",
+  "--admin-code": "adminCode",
+  "--admin-cookie": "adminCookie",
+  "--admin-locale-cookie": "adminLocaleCookie",
+  "--admin-email": "adminEmail",
+  "--portal-port": "portalPort",
+  "--admin-port": "adminPort",
+  "--db-name": "dbName",
+  "--db-url": "dbUrl",
+  "--redis-url": "redisUrl",
+  "--out": "out",
+};
 
 function sanitizeEnvValue(value) {
   return String(value).replace(/[\r\n"]/g, "").trim();
 }
 
-function parseArgs(rawArgs) {
-  const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
-  const options = {
+function normalizeComposeProjectName(prefix) {
+  const normalized = prefix
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "");
+  return normalized || "acct";
+}
+
+function deriveDatabaseName(prefix) {
+  const slug =
+    prefix
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 55) || "acct";
+  return `${slug}_account`;
+}
+
+function deriveScopedName(portalValue, suffix) {
+  const underscorePattern = new RegExp(`_${suffix}$`);
+  if (underscorePattern.test(portalValue)) {
+    return portalValue.replace(underscorePattern, `_admin_${suffix}`);
+  }
+  const hyphenPattern = new RegExp(`-${suffix}$`);
+  if (hyphenPattern.test(portalValue)) {
+    return portalValue.replace(hyphenPattern, `-admin-${suffix}`);
+  }
+  return `${portalValue}_admin`;
+}
+
+function createDefaultOptions() {
+  return {
     name: "账户门户",
     nameEn: "Account Portal",
     code: "ACCOUNT PORTAL",
     tagline: "高并发企业级账户基础设施与个人工作空间",
-    taglineEn: "High-concurrency enterprise account foundation & personal workspace",
+    taglineEn:
+      "High-concurrency enterprise account foundation & personal workspace",
     cookie: "portal_session",
     prefix: "acct",
     localeCookie: "portal_locale",
-    dbUrl:
-      "postgresql://portal:replace_with_db_password@127.0.0.1:5432/account_portal",
+    adminName: "账户管理后台",
+    adminNameEn: "Account Admin",
+    adminCode: "ADMIN CONSOLE",
+    adminTagline: "企业级账户基础设施运营监控与安全治理控制台",
+    adminTaglineEn:
+      "Enterprise account operations, RBAC governance & security audit console",
+    adminCookie: "admin_session",
+    adminLocaleCookie: "admin_locale",
+    adminEmail: "admin@example.com",
+    portalPort: "3000",
+    adminPort: "3001",
+    composeProjectName: "acct",
+    dbName: "acct_account",
+    dbUrl: "",
+    hasExplicitDbUrl: false,
     redisUrl: "redis://127.0.0.1:6379",
     out: ".env.local",
     dryRun: false,
     force: false,
     help: false,
   };
+}
 
-  const valueKeyMap = {
-    "--name": "name",
-    "--name-en": "nameEn",
-    "--code": "code",
-    "--tagline": "tagline",
-    "--tagline-en": "taglineEn",
-    "--cookie": "cookie",
-    "--prefix": "prefix",
-    "--locale-cookie": "localeCookie",
-    "--db-url": "dbUrl",
-    "--redis-url": "redisUrl",
-    "--out": "out",
-  };
+function applyDerivedDefaults(options, providedKeys) {
+  options.composeProjectName = normalizeComposeProjectName(options.prefix);
+  options.hasExplicitDbUrl = providedKeys.has("dbUrl");
+
+  if (!providedKeys.has("dbName")) {
+    options.dbName = deriveDatabaseName(options.prefix);
+  }
+  if (!providedKeys.has("adminName") && providedKeys.has("name")) {
+    options.adminName = `${options.name}管理后台`;
+  }
+  if (!providedKeys.has("adminNameEn") && providedKeys.has("nameEn")) {
+    options.adminNameEn = `${options.nameEn} Admin`;
+  }
+  if (!providedKeys.has("adminCode") && providedKeys.has("code")) {
+    options.adminCode = `${options.code} ADMIN`;
+  }
+  if (!providedKeys.has("adminCookie") && providedKeys.has("cookie")) {
+    options.adminCookie = deriveScopedName(options.cookie, "session");
+  }
+  if (!providedKeys.has("localeCookie") && providedKeys.has("prefix")) {
+    options.localeCookie = `${options.prefix}_locale`;
+  }
+  if (
+    !providedKeys.has("adminLocaleCookie") &&
+    (providedKeys.has("localeCookie") || providedKeys.has("prefix"))
+  ) {
+    options.adminLocaleCookie = deriveScopedName(
+      options.localeCookie,
+      "locale"
+    );
+  }
+  return options;
+}
+
+function parseArgs(rawArgs) {
+  const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+  const options = createDefaultOptions();
+  const providedKeys = new Set();
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
@@ -86,15 +197,16 @@ function parseArgs(rawArgs) {
     if (eqIndex > 0) {
       const flag = token.slice(0, eqIndex);
       const val = token.slice(eqIndex + 1);
-      const mapped = valueKeyMap[flag];
+      const mapped = VALUE_KEY_MAP[flag];
       if (!mapped) {
         throw new Error(`不支持的参数：${flag}（使用 --help 查看用法）`);
       }
       options[mapped] = val;
+      providedKeys.add(mapped);
       continue;
     }
 
-    const mapped = valueKeyMap[token];
+    const mapped = VALUE_KEY_MAP[token];
     if (!mapped) {
       throw new Error(`不支持的参数：${token}（使用 --help 查看用法）`);
     }
@@ -103,32 +215,109 @@ function parseArgs(rawArgs) {
       throw new Error(`参数 ${token} 缺少取值`);
     }
     options[mapped] = nextVal;
+    providedKeys.add(mapped);
     i += 1;
   }
 
-  return options;
+  return applyDerivedDefaults(options, providedKeys);
+}
+
+function validateIdentifier(flag, value) {
+  if (!IDENTIFIER_REGEX.test(value)) {
+    throw new Error(`${flag} 必须为 2～64 位字母、数字、下划线或短横线`);
+  }
+}
+
+function validatePort(flag, value) {
+  if (!PORT_REGEX.test(value)) {
+    throw new Error(`${flag} 必须为 1～65535 之间的整数端口号`);
+  }
+  const portNum = Number.parseInt(value, 10);
+  if (portNum < 1 || portNum > 65535) {
+    throw new Error(`${flag} 必须为 1～65535 之间的整数端口号`);
+  }
 }
 
 function validateOptions(options) {
-  if (!IDENTIFIER_REGEX.test(options.cookie)) {
-    throw new Error("--cookie 必须为 2～64 位字母、数字、下划线或短横线");
-  }
-  if (!IDENTIFIER_REGEX.test(options.prefix)) {
-    throw new Error("--prefix 必须为 2～64 位字母、数字、下划线或短横线");
-  }
-  if (!IDENTIFIER_REGEX.test(options.localeCookie)) {
+  validateIdentifier("--cookie", options.cookie);
+  validateIdentifier("--prefix", options.prefix);
+  validateIdentifier("--locale-cookie", options.localeCookie);
+  validateIdentifier("--admin-cookie", options.adminCookie);
+  validateIdentifier("--admin-locale-cookie", options.adminLocaleCookie);
+
+  if (!DB_NAME_REGEX.test(options.dbName)) {
     throw new Error(
-      "--locale-cookie 必须为 2～64 位字母、数字、下划线或短横线"
+      "--db-name 必须为 2～63 位字母、数字、下划线或短横线，且以字母/数字/下划线开头"
     );
+  }
+  if (!EMAIL_REGEX.test(options.adminEmail.trim())) {
+    throw new Error("--admin-email 必须为合法的邮箱地址");
+  }
+
+  validatePort("--portal-port", options.portalPort);
+  validatePort("--admin-port", options.adminPort);
+  if (options.portalPort === options.adminPort) {
+    throw new Error("--portal-port 与 --admin-port 严禁相同，请为双端分配独立端口");
+  }
+
+  if (options.cookie === options.adminCookie) {
+    throw new Error(
+      "--cookie 与 --admin-cookie 严禁同名，必须物理隔离门户与管理后台会话 Cookie"
+    );
+  }
+  if (options.localeCookie === options.adminLocaleCookie) {
+    throw new Error(
+      "--locale-cookie 与 --admin-locale-cookie 严禁同名，请为双端设置独立语言 Cookie"
+    );
+  }
+  const uniqueCookies = new Set([
+    options.cookie,
+    options.adminCookie,
+    options.localeCookie,
+    options.adminLocaleCookie,
+  ]);
+  if (uniqueCookies.size < 4) {
+    throw new Error("会话 Cookie 与语言偏好 Cookie 严禁同名冲突");
   }
 }
 
-function renderEnvContent(options, jwtSecret) {
+function generateIndependentSecrets() {
+  const jwtSecret = randomBytes(48).toString("hex");
+  let adminJwtSecret = randomBytes(48).toString("hex");
+  while (adminJwtSecret === jwtSecret) {
+    adminJwtSecret = randomBytes(48).toString("hex");
+  }
+  const dbPassword = randomBytes(24).toString("hex");
+  // 生成满足强密码规则（大小写 + 数字 + 长度 >= 8）的随机初始超管密码
+  const adminInitPassword = `Aa1-${randomBytes(12).toString("base64url")}`;
+  return { jwtSecret, adminJwtSecret, dbPassword, adminInitPassword };
+}
+
+function renderEnvContent(options, secrets) {
+  const effectiveDbUrl = options.hasExplicitDbUrl
+    ? options.dbUrl
+    : `postgresql://portal:${secrets.dbPassword}@127.0.0.1:5432/${options.dbName}`;
+
   const lines = [
-    `# 自动生成的独立衍生项目环境配置（请勿将真实密钥提交至 Git）`,
+    `# 自动生成的双端独立衍生项目环境配置（请勿将真实密钥提交至 Git）`,
     `# 生成时间：${new Date().toISOString()}`,
     ``,
-    `# --- 白标品牌与多项目隔离 ---`,
+    `# --- 1. 共享基础设施与 Docker Compose 多项目隔离 ---`,
+    `COMPOSE_PROJECT_NAME="${sanitizeEnvValue(options.composeProjectName)}"`,
+    `POSTGRES_USER="portal"`,
+    `POSTGRES_PASSWORD="${secrets.dbPassword}"`,
+    `POSTGRES_DB="${sanitizeEnvValue(options.dbName)}"`,
+    `POSTGRES_PORT="5432"`,
+    `DATABASE_URL="${sanitizeEnvValue(effectiveDbUrl)}"`,
+    `DB_POOL_MAX="20"`,
+    `DB_PREPARE="true"`,
+    `REDIS_URL="${sanitizeEnvValue(options.redisUrl)}"`,
+    `REDIS_PORT="6379"`,
+    `CACHE_KEY_PREFIX="${sanitizeEnvValue(options.prefix)}"`,
+    `PORTAL_PORT="${sanitizeEnvValue(options.portalPort)}"`,
+    `ADMIN_PORT="${sanitizeEnvValue(options.adminPort)}"`,
+    ``,
+    `# --- 2. 用户账户门户配置（apps/portal） ---`,
     `NEXT_PUBLIC_APP_NAME="${sanitizeEnvValue(options.name)}"`,
     `NEXT_PUBLIC_APP_NAME_EN="${sanitizeEnvValue(options.nameEn)}"`,
     `NEXT_PUBLIC_APP_CODE="${sanitizeEnvValue(options.code)}"`,
@@ -136,33 +325,49 @@ function renderEnvContent(options, jwtSecret) {
     `NEXT_PUBLIC_APP_TAGLINE_EN="${sanitizeEnvValue(options.taglineEn)}"`,
     `NEXT_PUBLIC_LOCALE_COOKIE_NAME="${sanitizeEnvValue(options.localeCookie)}"`,
     `SESSION_COOKIE_NAME="${sanitizeEnvValue(options.cookie)}"`,
-    `CACHE_KEY_PREFIX="${sanitizeEnvValue(options.prefix)}"`,
-    ``,
-    `# --- 数据库与缓存连接 ---`,
-    `DATABASE_URL="${sanitizeEnvValue(options.dbUrl)}"`,
-    `DB_POOL_MAX="20"`,
-    `DB_PREPARE="true"`,
-    `REDIS_URL="${sanitizeEnvValue(options.redisUrl)}"`,
-    ``,
-    `# --- 认证密钥与安全策略（已自动生成 48 字节高熵 JWT_SECRET） ---`,
-    `JWT_SECRET="${jwtSecret}"`,
+    `JWT_SECRET="${secrets.jwtSecret}"`,
     `JWT_EXPIRES_IN="24h"`,
+    `APP_DEMO_MODE="false"`,
+    `NEXT_PUBLIC_APP_DEMO_MODE="false"`,
+    `DEMO_USER_EMAIL="demo@example.com"`,
+    `DEMO_USER_PASSWORD=""`,
+    `DEMO_USER_NAME="演示用户"`,
+    `NEXT_PUBLIC_DEMO_EMAIL=""`,
+    `NEXT_PUBLIC_DEMO_PASSWORD=""`,
+    ``,
+    `# --- 3. 配套管理后台配置（apps/admin，独立密钥与 Cookie 隔离） ---`,
+    `NEXT_PUBLIC_ADMIN_NAME="${sanitizeEnvValue(options.adminName)}"`,
+    `NEXT_PUBLIC_ADMIN_NAME_EN="${sanitizeEnvValue(options.adminNameEn)}"`,
+    `NEXT_PUBLIC_ADMIN_CODE="${sanitizeEnvValue(options.adminCode)}"`,
+    `NEXT_PUBLIC_ADMIN_TAGLINE="${sanitizeEnvValue(options.adminTagline)}"`,
+    `NEXT_PUBLIC_ADMIN_TAGLINE_EN="${sanitizeEnvValue(options.adminTaglineEn)}"`,
+    `NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME="${sanitizeEnvValue(options.adminLocaleCookie)}"`,
+    `ADMIN_SESSION_COOKIE_NAME="${sanitizeEnvValue(options.adminCookie)}"`,
+    `ADMIN_JWT_SECRET="${secrets.adminJwtSecret}"`,
+    `ADMIN_JWT_EXPIRES_IN="12h"`,
+    `ADMIN_DEMO_MODE="false"`,
+    `NEXT_PUBLIC_ADMIN_DEMO_MODE="false"`,
+    `NEXT_PUBLIC_ADMIN_DEMO_EMAIL=""`,
+    `NEXT_PUBLIC_ADMIN_DEMO_PASSWORD=""`,
+    `ADMIN_INIT_EMAIL="${sanitizeEnvValue(options.adminEmail.trim().toLowerCase())}"`,
+    `ADMIN_INIT_PASSWORD="${secrets.adminInitPassword}"`,
+    `ADMIN_INIT_NAME="系统超级管理员"`,
+    ``,
+    `# --- 4. 安全策略、反向代理与数据生命周期 ---`,
+    `COOKIE_SECURE=""`,
     `TRUST_PROXY="false"`,
     `ALLOWED_ORIGINS=""`,
     `ARGON2_MAX_CONCURRENCY="16"`,
-    ``,
-    `# --- 数据生命周期与演示模式 ---`,
     `SESSION_RETENTION_DAYS="30"`,
     `AUDIT_LOG_RETENTION_DAYS="180"`,
-    `APP_DEMO_MODE="false"`,
-    `NEXT_PUBLIC_APP_DEMO_MODE="false"`,
+    `ADMIN_AUDIT_LOG_RETENTION_DAYS="365"`,
     ``,
-    `# --- SMTP 邮件验证码配置（上线前请替换为真实发信凭据） ---`,
+    `# --- 5. SMTP 邮件验证码配置与邮箱注册策略（上线前请替换为真实发信凭据） ---`,
     `SMTP_SERVER="smtp.example.com"`,
     `SMTP_PORT="465"`,
     `SMTP_USER="noreply@example.com"`,
     `SMTP_PASS="replace-with-smtp-auth-code"`,
-    `SMTP_RECEIVER=""`,
+    `SMTP_FROM=""`,
     `EXTRA_ALLOWED_EMAIL_DOMAINS=""`,
     ``,
   ];
@@ -177,8 +382,8 @@ function main() {
   }
 
   validateOptions(options);
-  const jwtSecret = randomBytes(48).toString("hex");
-  const content = renderEnvContent(options, jwtSecret);
+  const secrets = generateIndependentSecrets();
+  const content = renderEnvContent(options, secrets);
 
   if (options.dryRun) {
     process.stdout.write(content);
@@ -195,10 +400,15 @@ function main() {
   mkdirSync(path.dirname(targetPath), { recursive: true });
   writeFileSync(targetPath, content, { encoding: "utf8", mode: 0o600 });
   process.stdout.write(
-    `[project:init] 已生成多项目隔离配置文件：${targetPath}\n` +
-      `  品牌：${options.name} / ${options.nameEn} (${options.code})\n` +
-      `  隔离键：cookie=${options.cookie}, prefix=${options.prefix}, localeCookie=${options.localeCookie}\n` +
-      `  密钥：已自动生成 48 字节高熵 JWT_SECRET（96 位 hex）\n`
+    `[project:init] 已生成双端多项目零冲突隔离配置文件：${targetPath}\n` +
+      `  容器与库：COMPOSE_PROJECT_NAME=${options.composeProjectName}, POSTGRES_DB=${options.dbName}, ports=${options.portalPort}/${options.adminPort}\n` +
+      `  门户品牌：${options.name} / ${options.nameEn} (${options.code})\n` +
+      `  后台品牌：${options.adminName} / ${options.adminNameEn} (${options.adminCode})\n` +
+      `  门户隔离：cookie=${options.cookie}, localeCookie=${options.localeCookie}\n` +
+      `  后台隔离：adminCookie=${options.adminCookie}, adminLocaleCookie=${options.adminLocaleCookie}\n` +
+      `  初始超管：${options.adminEmail.trim().toLowerCase()}（已自动生成随机强密码写入配置文件）\n` +
+      `  共享前缀：prefix=${options.prefix}\n` +
+      `  独立密钥：已自动生成两份独立 48 字节高熵 JWT 密钥与独立随机数据库密码\n`
   );
 }
 

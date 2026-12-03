@@ -1,26 +1,28 @@
-# 依赖与构建缓存
-node_modules
-.next
-out
-build
-coverage
+# Monorepo 依赖与构建产物（递归忽略根及所有子包）
+**/node_modules
+**/.next
+**/out
+**/build
+**/coverage
+**/*.tsbuildinfo
 
-# 本地嵌入式数据库与环境文件
-.data
-.env
-.env.local
-.env.*.local
+# 本地嵌入式数据库与敏感环境文件
+**/.data
+**/.env
+**/.env.*
 
-# 版本控制与日志
+# 版本控制、IDE 与日志
 .git
 .gitignore
-*.log
+.github
+.vscode
+**/*.log
 npm-debug.log*
 pnpm-debug.log*
 
-# 文档与编排文件
-account-portal-plan.md
+# 文档与容器编排文件
+*.md
 Dockerfile
+**/Dockerfile
 docker-compose.yml
 .dockerignore
-README.md

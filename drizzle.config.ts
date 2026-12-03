@@ -13,7 +13,7 @@ const isPglite = databaseUrl.startsWith("pglite://");
 const pglitePath = isPglite ? databaseUrl.replace(/^pglite:\/\//, "") : "";
 
 export default defineConfig({
-  schema: "./src/server/db/schema.ts",
+  schema: "./packages/shared/src/db/schema.ts",
   out: "./drizzle",
   dialect: "postgresql",
   ...(isPglite

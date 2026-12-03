@@ -1,8 +1,9 @@
-# 现代 SaaS 用户账户门户 - 生产级容器编排（PostgreSQL 19 + Redis 7 + Next.js Standalone）
+# 现代 SaaS 账户基础设施 Monorepo - 双端生产级容器编排（PostgreSQL 19 + Redis 7 + Portal :3000 + Admin :3001）
+# 同宿主机多项目并行部署：请为每套项目配置独立 COMPOSE_PROJECT_NAME、宿主机端口与 CACHE_KEY_PREFIX，
+# 所有服务均不硬编码 container_name，由 Docker Compose 自动按项目名隔离容器、默认网络与命名卷。
 services:
   db:
     image: postgres:19-alpine
-    container_name: account-portal-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-portal}
@@ -26,9 +27,8 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: account-portal-redis
     restart: unless-stopped
-    # 开启 AOF 持久化与 256MB LRU 淘汰策略，兼顾资料缓存与登录限流计数
+    # 开启 AOF 持久化与 256MB LRU 淘汰策略，支撑双端共享资料缓存、登录限流与跨端会话黑名单
     command: >
       redis-server
       --appendonly yes
@@ -45,10 +45,10 @@ services:
       retries: 10
       start_period: 5s
 
-  app:
+  portal:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: apps/portal/Dockerfile
       args:
         NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-账户门户}
         NEXT_PUBLIC_APP_NAME_EN: ${NEXT_PUBLIC_APP_NAME_EN:-Account Portal}
@@ -57,10 +57,11 @@ services:
         NEXT_PUBLIC_APP_TAGLINE_EN: ${NEXT_PUBLIC_APP_TAGLINE_EN:-High-concurrency enterprise account foundation & personal workspace}
         NEXT_PUBLIC_LOCALE_COOKIE_NAME: ${NEXT_PUBLIC_LOCALE_COOKIE_NAME:-portal_locale}
         NEXT_PUBLIC_APP_DEMO_MODE: ${NEXT_PUBLIC_APP_DEMO_MODE:-false}
-    container_name: account-portal-app
+        NEXT_PUBLIC_DEMO_EMAIL: ${NEXT_PUBLIC_DEMO_EMAIL:-}
+        NEXT_PUBLIC_DEMO_PASSWORD: ${NEXT_PUBLIC_DEMO_PASSWORD:-}
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-3000}:3000"
+      - "${PORTAL_PORT:-3000}:3000"
     depends_on:
       db:
         condition: service_healthy
@@ -70,7 +71,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
       HOSTNAME: "0.0.0.0"
-      # 多项目白标、国际化与命名空间隔离
+      # 门户白标品牌、语言与 Cookie 隔离（严禁与后台共享 Cookie 与签名密钥）
       NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-账户门户}
       NEXT_PUBLIC_APP_NAME_EN: ${NEXT_PUBLIC_APP_NAME_EN:-Account Portal}
       NEXT_PUBLIC_APP_CODE: ${NEXT_PUBLIC_APP_CODE:-ACCOUNT PORTAL}
@@ -78,32 +79,107 @@ services:
       NEXT_PUBLIC_APP_TAGLINE_EN: ${NEXT_PUBLIC_APP_TAGLINE_EN:-High-concurrency enterprise account foundation & personal workspace}
       NEXT_PUBLIC_LOCALE_COOKIE_NAME: ${NEXT_PUBLIC_LOCALE_COOKIE_NAME:-portal_locale}
       SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-portal_session}
+      # 与 admin 共用同一 CACHE_KEY_PREFIX，确保后台封禁/改密/改资料实时失效门户缓存与会话
       CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-acct}
-      # 数据库与缓存连接（接入 PgBouncer 事务池时将 DB_PREPARE 设为 false）
+      # 共享数据库与 Redis（接入 PgBouncer 事务池时将 DB_PREPARE 设为 false）
       DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
       DB_POOL_MAX: ${DB_POOL_MAX:-20}
       DB_PREPARE: ${DB_PREPARE:-true}
       REDIS_URL: redis://redis:6379
-      # 安全、限流与代理配置
+      # 门户独立 JWT 签名密钥（最小权限：仅注入门户容器，不注入 ADMIN_JWT_SECRET）
       JWT_SECRET: ${JWT_SECRET:-replace-with-at-least-32-chars-production-secret}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       ARGON2_MAX_CONCURRENCY: ${ARGON2_MAX_CONCURRENCY:-16}
       # 数据生命周期治理
       SESSION_RETENTION_DAYS: ${SESSION_RETENTION_DAYS:-30}
       AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-180}
-      # 演示开关与 SMTP 邮件服务
+      # 门户演示模式与可选演示账号配置（生产环境请保持关闭）
       APP_DEMO_MODE: ${APP_DEMO_MODE:-false}
       NEXT_PUBLIC_APP_DEMO_MODE: ${NEXT_PUBLIC_APP_DEMO_MODE:-false}
+      DEMO_USER_EMAIL: ${DEMO_USER_EMAIL:-}
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:-}
+      DEMO_USER_NAME: ${DEMO_USER_NAME:-}
+      NEXT_PUBLIC_DEMO_EMAIL: ${NEXT_PUBLIC_DEMO_EMAIL:-}
+      NEXT_PUBLIC_DEMO_PASSWORD: ${NEXT_PUBLIC_DEMO_PASSWORD:-}
+      # SMTP 邮件服务与邮箱注册域名白名单（SMTP_FROM 未填时回退 SMTP_USER；EXTRA_ALLOWED_EMAIL_DOMAINS="*" 放行全部合规域名）
       SMTP_SERVER: ${SMTP_SERVER:-smtp.example.com}
       SMTP_PORT: ${SMTP_PORT:-465}
       SMTP_USER: ${SMTP_USER:-noreply@example.com}
       SMTP_PASS: ${SMTP_PASS:-replace-with-smtp-auth-code}
-      SMTP_RECEIVER: ${SMTP_RECEIVER:-}
+      SMTP_FROM: ${SMTP_FROM:-}
       EXTRA_ALLOWED_EMAIL_DOMAINS: ${EXTRA_ALLOWED_EMAIL_DOMAINS:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  admin:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+      args:
+        NEXT_PUBLIC_ADMIN_NAME: ${NEXT_PUBLIC_ADMIN_NAME:-账户管理后台}
+        NEXT_PUBLIC_ADMIN_NAME_EN: ${NEXT_PUBLIC_ADMIN_NAME_EN:-Account Admin}
+        NEXT_PUBLIC_ADMIN_CODE: ${NEXT_PUBLIC_ADMIN_CODE:-ADMIN CONSOLE}
+        NEXT_PUBLIC_ADMIN_TAGLINE: ${NEXT_PUBLIC_ADMIN_TAGLINE:-企业级账户基础设施运营监控与安全治理控制台}
+        NEXT_PUBLIC_ADMIN_TAGLINE_EN: ${NEXT_PUBLIC_ADMIN_TAGLINE_EN:-Enterprise account operations, RBAC governance & security audit console}
+        NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME: ${NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME:-admin_locale}
+        NEXT_PUBLIC_ADMIN_DEMO_MODE: ${NEXT_PUBLIC_ADMIN_DEMO_MODE:-false}
+        NEXT_PUBLIC_ADMIN_DEMO_EMAIL: ${NEXT_PUBLIC_ADMIN_DEMO_EMAIL:-}
+        NEXT_PUBLIC_ADMIN_DEMO_PASSWORD: ${NEXT_PUBLIC_ADMIN_DEMO_PASSWORD:-}
+    restart: unless-stopped
+    ports:
+      - "${ADMIN_PORT:-3001}:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      HOSTNAME: "0.0.0.0"
+      # 后台白标品牌、语言与 Cookie 隔离（与门户完全独立）
+      NEXT_PUBLIC_ADMIN_NAME: ${NEXT_PUBLIC_ADMIN_NAME:-账户管理后台}
+      NEXT_PUBLIC_ADMIN_NAME_EN: ${NEXT_PUBLIC_ADMIN_NAME_EN:-Account Admin}
+      NEXT_PUBLIC_ADMIN_CODE: ${NEXT_PUBLIC_ADMIN_CODE:-ADMIN CONSOLE}
+      NEXT_PUBLIC_ADMIN_TAGLINE: ${NEXT_PUBLIC_ADMIN_TAGLINE:-企业级账户基础设施运营监控与安全治理控制台}
+      NEXT_PUBLIC_ADMIN_TAGLINE_EN: ${NEXT_PUBLIC_ADMIN_TAGLINE_EN:-Enterprise account operations, RBAC governance & security audit console}
+      NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME: ${NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME:-admin_locale}
+      ADMIN_SESSION_COOKIE_NAME: ${ADMIN_SESSION_COOKIE_NAME:-admin_session}
+      # 与 portal 共享同一 CACHE_KEY_PREFIX，驱动跨端缓存失效与会话即时吊销
+      CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-acct}
+      # 共享数据库与 Redis
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
+      DB_PREPARE: ${DB_PREPARE:-true}
+      REDIS_URL: redis://redis:6379
+      # 后台独立 JWT 签名密钥（最小权限：仅注入后台容器，不注入门户 JWT_SECRET）
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-replace-with-independent-admin-jwt-secret-at-least-32-chars}
+      ADMIN_JWT_EXPIRES_IN: ${ADMIN_JWT_EXPIRES_IN:-12h}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      ARGON2_MAX_CONCURRENCY: ${ARGON2_MAX_CONCURRENCY:-16}
+      # 数据生命周期治理（供后台手动触发分批清理使用）
+      SESSION_RETENTION_DAYS: ${SESSION_RETENTION_DAYS:-30}
+      AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-180}
+      ADMIN_AUDIT_LOG_RETENTION_DAYS: ${ADMIN_AUDIT_LOG_RETENTION_DAYS:-365}
+      # 后台初始超管配置与演示模式开关（生产环境请关闭演示模式）
+      ADMIN_INIT_EMAIL: ${ADMIN_INIT_EMAIL:-}
+      ADMIN_INIT_PASSWORD: ${ADMIN_INIT_PASSWORD:-}
+      ADMIN_INIT_NAME: ${ADMIN_INIT_NAME:-}
+      ADMIN_DEMO_MODE: ${ADMIN_DEMO_MODE:-false}
+      NEXT_PUBLIC_ADMIN_DEMO_MODE: ${NEXT_PUBLIC_ADMIN_DEMO_MODE:-false}
+      NEXT_PUBLIC_ADMIN_DEMO_EMAIL: ${NEXT_PUBLIC_ADMIN_DEMO_EMAIL:-}
+      NEXT_PUBLIC_ADMIN_DEMO_PASSWORD: ${NEXT_PUBLIC_ADMIN_DEMO_PASSWORD:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/health || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5

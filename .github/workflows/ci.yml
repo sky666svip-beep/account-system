@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Lint, Typecheck, Test & Build
+    name: Monorepo Lint, Typecheck, Test & Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -21,10 +21,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 自动读取根目录 package.json 中的 packageManager 字段（pnpm@11.3.0），避免双处声明版本冲突
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 11.3.0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -32,25 +31,30 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Install dependencies
+      - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run ESLint
+      # 全工作区 ESLint 检查（覆盖 packages/shared、apps/portal 与 apps/admin）
+      - name: Run ESLint across workspace
         run: pnpm lint
 
-      - name: Run TypeScript typecheck
+      - name: Run TypeScript typecheck across workspace
         run: pnpm typecheck
 
-      - name: Run unit tests
+      - name: Run unit tests across workspace
         run: pnpm test
 
-      - name: Build Next.js standalone bundle
+      - name: Build portal & admin standalone bundles
         env:
           DATABASE_URL: pglite://.data/pglite
           REDIS_URL: memory
-          JWT_SECRET: ci-build-placeholder-secret-at-least-32-chars-long
+          JWT_SECRET: ci-build-portal-dummy-secret-at-least-32-chars-long
           JWT_EXPIRES_IN: 24h
+          ADMIN_JWT_SECRET: ci-build-admin-dummy-secret-at-least-32-chars-long
+          ADMIN_JWT_EXPIRES_IN: 12h
           APP_DEMO_MODE: "false"
           NEXT_PUBLIC_APP_DEMO_MODE: "false"
+          ADMIN_DEMO_MODE: "false"
+          NEXT_PUBLIC_ADMIN_DEMO_MODE: "false"
           NEXT_TELEMETRY_DISABLED: "1"
         run: pnpm build
