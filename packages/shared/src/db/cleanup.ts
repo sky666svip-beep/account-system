@@ -365,7 +365,9 @@ async function main(): Promise<void> {
 
 const isDirectExecution =
   process.argv[1] !== undefined &&
-  process.argv[1].replace(/\\/g, "/").endsWith("db/cleanup.ts");
+  /((?:db\/cleanup\.ts)|(?:db-cleanup\.m?js))$/.test(
+    process.argv[1].replace(/\\/g, "/")
+  );
 
 if (isDirectExecution) {
   main().catch((error) => {

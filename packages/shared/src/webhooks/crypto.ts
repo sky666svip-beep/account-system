@@ -39,6 +39,26 @@ export type VerifyWebhookSignatureResult =
   | { valid: true; timestamp: number }
   | { valid: false; reason: string };
 
+/** 下游消费端 Webhook X-Webhook-Id 防重放去重存储抽象 */
+export interface WebhookReplayStore {
+  /** 原子占位指定投递 ID；首次占位成功返回 true，窗口内重复投递返回 false */
+  claim(deliveryId: string, ttlSeconds: number): Promise<boolean>;
+}
+
+export interface VerifyWebhookDeliveryParams
+  extends VerifyWebhookSignatureParams {
+  /** 请求头 X-Webhook-Id（传入 replayStore 时必填） */
+  webhookId?: string | null;
+  /** 可选防重放去重存储（推荐传入 createCacheWebhookReplayStore()） */
+  replayStore?: WebhookReplayStore;
+  /** 防重放去重键保留时长（秒，默认至少 600 秒或 2 × toleranceSeconds） */
+  replayTtlSeconds?: number;
+}
+
+export type VerifyWebhookDeliveryResult =
+  | { valid: true; timestamp: number; webhookId?: string }
+  | { valid: false; reason: string };
+
 /**
  * 生成高熵 Webhook 签名密钥（whsec_ + 32 字节 Base64url）与前 14 位脱敏前缀
  */
@@ -244,4 +264,50 @@ export function verifyWebhookSignature(
   }
 
   return { valid: false, reason: "Webhook 签名校验未通过" };
+}
+
+/**
+ * 组合校验 Webhook HMAC 签名与可选 X-Webhook-Id 幂等防重放去重（供下游消费端使用）
+ */
+export async function verifyWebhookDelivery(
+  params: VerifyWebhookDeliveryParams
+): Promise<VerifyWebhookDeliveryResult> {
+  const signatureResult = verifyWebhookSignature(params);
+  if (!signatureResult.valid) {
+    return signatureResult;
+  }
+
+  const normalizedWebhookId = params.webhookId?.trim() || undefined;
+  if (params.replayStore) {
+    if (!normalizedWebhookId) {
+      return {
+        valid: false,
+        reason: "缺少 X-Webhook-Id 投递标识，无法执行防重放去重校验",
+      };
+    }
+    const tolerance = Math.max(
+      0,
+      Math.floor(params.toleranceSeconds ?? WEBHOOK_SIGNATURE_TOLERANCE_SECONDS)
+    );
+    const replayTtlSeconds = Math.max(
+      60,
+      Math.floor(params.replayTtlSeconds ?? Math.max(600, tolerance * 2))
+    );
+    const claimed = await params.replayStore.claim(
+      normalizedWebhookId,
+      replayTtlSeconds
+    );
+    if (!claimed) {
+      return {
+        valid: false,
+        reason: "检测到重复的 X-Webhook-Id 投递，已按防重放策略拒绝",
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    timestamp: signatureResult.timestamp,
+    ...(normalizedWebhookId ? { webhookId: normalizedWebhookId } : {}),
+  };
 }

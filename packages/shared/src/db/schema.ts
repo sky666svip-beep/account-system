@@ -60,6 +60,11 @@ export const users = pgTable(
     index("users_status_created_idx").on(table.status, table.createdAt),
     index("users_created_at_idx").on(table.createdAt),
     index("users_last_login_at_idx").on(table.lastLoginAt),
+    index("users_email_trgm_idx").using("gin", table.email.op("gin_trgm_ops")),
+    index("users_display_name_trgm_idx").using(
+      "gin",
+      table.displayName.op("gin_trgm_ops")
+    ),
   ]
 );
 
@@ -144,6 +149,10 @@ export const securityAuditLogs = pgTable(
     index("security_audit_logs_status_time_idx").on(
       table.status,
       table.createdAt
+    ),
+    index("security_audit_logs_ip_trgm_idx").using(
+      "gin",
+      table.ipAddress.op("gin_trgm_ops")
     ),
   ]
 );

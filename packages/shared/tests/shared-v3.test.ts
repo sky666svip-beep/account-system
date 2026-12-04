@@ -60,6 +60,7 @@ import {
   WebhookSsrfError,
   assertSafeWebhookUrl,
   computeBackoffDelayMs,
+  createCacheWebhookReplayStore,
   decryptWebhookSecret,
   deliverWebhookById,
   dispatchAccountEvent,
@@ -69,6 +70,7 @@ import {
   processPendingWebhookDeliveries,
   sendWebhookTestPing,
   signWebhookPayload,
+  verifyWebhookDelivery,
   verifyWebhookSignature,
 } from "../src/webhooks";
 
@@ -481,6 +483,58 @@ describe("@account-system/shared/webhooks 加密、HMAC 签名与 SSRF 防护", 
     ).toBe(true);
   });
 
+  it("verifyWebhookDelivery 结合 createCacheWebhookReplayStore 应拒绝缺失或重复的 X-Webhook-Id 重放", async () => {
+    clearMemoryCache();
+    const secret = generateWebhookSecret().secret;
+    const rawBody = JSON.stringify({
+      id: uuidv7(),
+      type: "user.enabled",
+      data: { userId: uuidv7() },
+    });
+    const ts = Math.floor(Date.now() / 1_000);
+    const header = signWebhookPayload(rawBody, secret, ts);
+    const replayStore = createCacheWebhookReplayStore("test-wh-replay");
+    const deliveryId = uuidv7();
+
+    // 缺少 X-Webhook-Id 时拒绝
+    const missingIdRes = await verifyWebhookDelivery({
+      rawBody,
+      signatureHeader: header,
+      secret,
+      webhookId: "",
+      replayStore,
+      nowSeconds: ts,
+    });
+    expect(missingIdRes.valid).toBe(false);
+
+    // 首次消费成功
+    const firstRes = await verifyWebhookDelivery({
+      rawBody,
+      signatureHeader: header,
+      secret,
+      webhookId: deliveryId,
+      replayStore,
+      nowSeconds: ts,
+    });
+    expect(firstRes).toEqual({
+      valid: true,
+      timestamp: ts,
+      webhookId: deliveryId,
+    });
+
+    // 同一 X-Webhook-Id 在窗口内重放必须被拒绝
+    const replayRes = await verifyWebhookDelivery({
+      rawBody,
+      signatureHeader: header,
+      secret,
+      webhookId: deliveryId,
+      replayStore,
+      nowSeconds: ts + 5,
+    });
+    expect(replayRes.valid).toBe(false);
+    clearMemoryCache();
+  });
+
   it("SSRF 守卫应拦截 HTTP、本地域名、全部私有/回环/元数据/IPv6 映射地址，并支持 allowPrivate 开关", async () => {
     const blockedIps = [
       "0.0.0.0",
@@ -589,6 +643,12 @@ describe("@account-system/shared/webhooks 真实本地 HTTP 投递、指数退�
           headers: req.headers,
           rawBody: Buffer.concat(chunks).toString("utf8"),
         });
+        if (req.url === "/redirect-302") {
+          res.statusCode = 302;
+          res.setHeader("Location", "/hooks/account");
+          res.end();
+          return;
+        }
         res.statusCode = nextStatusCode;
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ ok: nextStatusCode < 300 }));
@@ -727,7 +787,28 @@ describe("@account-system/shared/webhooks 真实本地 HTTP 投递、指数退�
     // 4. 不存在的 deliveryId 返回 null
     await expect(deliverWebhookById(uuidv7())).resolves.toBeNull();
 
-    // 5. 校验 webhook 指标已自动记录到 Prometheus Registry
+    // 5. 遇到 3xx 重定向响应必须严格拦截拒绝（防 SSRF 重定向绕过）
+    const redirectEndpointId = uuidv7();
+    const redirectSecret = generateWebhookSecret();
+    await db.insert(webhookEndpoints).values({
+      id: redirectEndpointId,
+      name: "重定向拦截测试",
+      url: `${baseUrl}/redirect-302`,
+      secretEncrypted: encryptWebhookSecret(redirectSecret.secret),
+      secretPrefix: redirectSecret.secretPrefix,
+      events: JSON.stringify(["webhook.ping"]),
+      status: "active",
+      description: "redirect block test",
+      timeoutMs: 3_000,
+      maxRetries: 0,
+    });
+    const redirectPing = await sendWebhookTestPing(redirectEndpointId, {
+      allowPrivate: true,
+    });
+    expect(redirectPing.status).toBe("dead_letter");
+    expect(redirectPing.error).toContain("重定向");
+
+    // 6. 校验 webhook 指标已自动记录到 Prometheus Registry
     const { body } = await renderPrometheusMetrics();
     expect(body).toContain("webhook_deliveries_total");
     expect(body).toContain("webhook_delivery_duration_seconds");
@@ -924,5 +1005,89 @@ describe("@account-system/shared v3 RBAC、校验 Schema 与生产预检扩展",
     expect(prodReport.warnings.map((w) => w.code)).toContain(
       "WEBHOOK_ALLOW_PRIVATE_URLS_IN_PRODUCTION"
     );
+
+    // 生产态配置过短或占位 METRICS_BEARER_TOKEN 必须阻断
+    const weakMetricsProd = runProductionPreflight(
+      {
+        NODE_ENV: "production",
+        JWT_SECRET:
+          "9f8e7d6c5b4a39281726354453627180a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        ADMIN_JWT_SECRET:
+          "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+        DATABASE_URL: "postgresql://portal:strong_pass@db:5432/account_portal",
+        REDIS_URL: "redis://redis:6379",
+        METRICS_BEARER_TOKEN: "short-weak-token",
+      },
+      { requireAdminSecret: true }
+    );
+    expect(weakMetricsProd.ok).toBe(false);
+    expect(weakMetricsProd.errors.map((e) => e.code)).toContain(
+      "METRICS_BEARER_TOKEN_WEAK"
+    );
+  });
+
+  it("dispatchAccountEvent 应遵守 bounded concurrency 并发上限完成多订阅端点分发", async () => {
+    await ensureDatabaseReady();
+    await db.delete(webhookDeliveries);
+    await db.delete(webhookEndpoints);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let receivedCount = 0;
+
+    const server = http.createServer(
+      (_req: IncomingMessage, res: ServerResponse) => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) {
+          maxInFlight = inFlight;
+        }
+        setTimeout(() => {
+          inFlight -= 1;
+          receivedCount += 1;
+          res.statusCode = 200;
+          res.end("ok");
+        }, 25);
+      }
+    );
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+
+    try {
+      const address = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      for (let idx = 0; idx < 6; idx++) {
+        const { secret, secretPrefix } = generateWebhookSecret();
+        await db.insert(webhookEndpoints).values({
+          id: uuidv7(),
+          name: `并发测试端点-${idx + 1}`,
+          url: `${baseUrl}/hook-${idx + 1}`,
+          secretEncrypted: encryptWebhookSecret(secret),
+          secretPrefix,
+          events: JSON.stringify(["user.password_changed"]),
+          status: "active",
+          description: "bounded concurrency test",
+          timeoutMs: 3_000,
+          maxRetries: 0,
+        });
+      }
+
+      const result = await dispatchAccountEvent(
+        "user.password_changed",
+        { userId: uuidv7() },
+        { allowPrivate: true, awaitDelivery: true, concurrency: 2 }
+      );
+
+      expect(result.queuedCount).toBe(6);
+      expect(receivedCount).toBe(6);
+      expect(maxInFlight).toBeGreaterThanOrEqual(1);
+      expect(maxInFlight).toBeLessThanOrEqual(2);
+    } finally {
+      await db.delete(webhookDeliveries);
+      await db.delete(webhookEndpoints);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -15,6 +15,7 @@ import { v7 as uuidv7 } from "uuid";
 import { hashPassword } from "../auth/password";
 import { getServerEnv } from "../config/env";
 import { findWorkspaceRoot } from "../config/workspace";
+import { logger } from "../http/logger";
 import * as schema from "./schema";
 
 export type DbMode = "postgres" | "pglite";
@@ -270,6 +271,13 @@ CREATE INDEX IF NOT EXISTS "webhook_deliveries_retry_queue_idx" ON "webhook_deli
 CREATE INDEX IF NOT EXISTS "webhook_deliveries_created_at_idx" ON "webhook_deliveries" USING btree ("created_at");
 `;
 
+const POSTGRES_GIN_INDEXES_DDL = `
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX IF NOT EXISTS "users_email_trgm_idx" ON "users" USING gin ("email" gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS "users_display_name_trgm_idx" ON "users" USING gin ("display_name" gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS "security_audit_logs_ip_trgm_idx" ON "security_audit_logs" USING gin ("ip_address" gin_trgm_ops);
+`;
+
 /** 识别 PostgreSQL / PGlite 唯一约束冲突错误（SQLSTATE 23505） */
 export function isUniqueConstraintError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
@@ -365,6 +373,10 @@ function createRuntime(url: string): DbRuntimeState {
     connect_timeout: 10,
     // 接入 PgBouncer 事务级连接池时设置 DB_PREPARE=false 禁用服务端预编译语句
     prepare: env.DB_PREPARE,
+    // 限制单条 SQL 最大执行时长（默认 15000ms，防止慢查询耗尽连接池；设为 0 可关闭）
+    ...(env.DB_STATEMENT_TIMEOUT_MS > 0
+      ? { connection: { statement_timeout: env.DB_STATEMENT_TIMEOUT_MS } }
+      : {}),
     onnotice: () => {},
   });
 
@@ -477,6 +489,15 @@ export async function ensureAllTablesExist(): Promise<void> {
 
   if (runtime.postgresClient) {
     await runtime.postgresClient.unsafe(ALL_TABLES_DDL);
+    try {
+      await runtime.postgresClient.unsafe(POSTGRES_GIN_INDEXES_DDL);
+    } catch (error) {
+      logger.warn(
+        "db/index",
+        "跳过 PostgreSQL pg_trgm GIN 索引初始化（可能缺少扩展创建权限）",
+        { error }
+      );
+    }
   }
 }
 
@@ -515,12 +536,29 @@ export async function withPostgresAdvisoryLock<T>(
   }
 }
 
-/** 检测数据库连通性，供 /api/health 探针调用 */
+function isDatabaseSchemaReadyResult(result: unknown): boolean {
+  const rows = Array.isArray(result)
+    ? result
+    : result && typeof result === "object" && "rows" in result
+      ? ((result as { rows?: unknown[] }).rows ?? [])
+      : [];
+  const firstRow = rows[0] as { ready?: unknown } | undefined;
+  return firstRow?.ready === true || firstRow?.ready === "t";
+}
+
+/** 检测数据库连通性及核心业务表就绪状态，供 /api/health 与 /api/ready 探针调用 */
 export async function checkDbHealth(): Promise<boolean> {
   try {
     await ensureDatabaseReady();
-    await db.execute(sql`SELECT 1`);
-    return true;
+    const result = await db.execute(
+      sql`SELECT (
+        to_regclass('public.users') IS NOT NULL AND
+        to_regclass('public.user_sessions') IS NOT NULL AND
+        to_regclass('public.admin_users') IS NOT NULL AND
+        to_regclass('public.admin_sessions') IS NOT NULL
+      ) AS ready`
+    );
+    return isDatabaseSchemaReadyResult(result);
   } catch {
     return false;
   }

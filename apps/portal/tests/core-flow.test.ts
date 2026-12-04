@@ -1,5 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import {
+  createHmac,
+  createSign,
+  generateKeyPairSync,
+  type KeyObject,
+} from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { eq } from "drizzle-orm";
@@ -131,6 +136,7 @@ import { GET as oauthStartRouteGet } from "@/app/api/auth/oauth/[provider]/route
 import { GET as oauthCallbackRouteGet } from "@/app/api/auth/oauth/[provider]/callback/route";
 import {
   clearOidcDiscoveryCacheForTest,
+  getConfiguredOAuthProviders,
   getEnabledOAuthProviders,
   getOAuthStateCookieName,
   hasUsablePassword,
@@ -1031,20 +1037,20 @@ describe("V2 注册自动登录、找回密码踢全端与安全中心改密业�
     expect(changed.result.changed).toBe(true);
     expect(changed.sessionVersion).toBe(2);
 
-    // 模拟路由层使用新 sessionVersion 为当前设备 B 重签会话令牌
-    const refreshedDeviceB = await signSessionToken({
-      userId,
-      sessionVersion: changed.sessionVersion,
-    });
-
     // 旧设备 A 与改密前旧令牌 B 均立即失效（返回 null -> 401）
     await expect(getAuthenticatedUser(deviceA.token)).resolves.toBeNull();
     await expect(getAuthenticatedUser(deviceB.token)).resolves.toBeNull();
 
-    // 当前设备 B 重签后的新令牌保持有效在线
-    const authedB = await getAuthenticatedUser(refreshedDeviceB.token);
+    // 改密返回已落库 user_sessions 的新会话令牌保持有效在线；未落库游离 JWT 必须被拒绝
+    const authedB = await getAuthenticatedUser(changed.token);
     expect(authedB?.id).toBe(userId);
     expect(authedB?.sessionVersion).toBe(2);
+
+    const orphanSigned = await signSessionToken({
+      userId,
+      sessionVersion: changed.sessionVersion,
+    });
+    await expect(getAuthenticatedUser(orphanSigned.token)).resolves.toBeNull();
 
     // 确认新密码可登录、旧密码不可登录
     await expect(
@@ -2592,6 +2598,46 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
     await expect(isTokenRevoked(orphanJti)).resolves.toBe(false);
   });
 
+  it("即使资料缓存热命中且黑名单丢键，已登出或被单端强踢会话仍应立即返回 null", async () => {
+    const userId = uuidv7();
+    const email = "cache-hit-revoke@gmail.com";
+    await db.insert(users).values({
+      id: userId,
+      email,
+      passwordHash: await hashPassword("CacheRevokePass123"),
+      displayName: "防缓存绕过用户",
+      status: "active",
+      sessionVersion: 1,
+    });
+
+    const devA = await loginWithPassword({
+      email,
+      password: "CacheRevokePass123",
+      ip: "10.82.0.1",
+    });
+    const devB = await loginWithPassword({
+      email,
+      password: "CacheRevokePass123",
+      ip: "10.82.0.2",
+    });
+
+    await revokeSingleSession({
+      userId,
+      targetSessionId: devA.jti,
+      currentJti: devB.jti,
+    });
+    await logoutSession(devB.token);
+
+    // 清空黑名单后重新预热用户资料缓存，验证鉴权不会因资料缓存命中而绕过会话吊销
+    clearMemoryCache();
+    const warmedProfile = await userRepository.findProfileById(userId);
+    expect(warmedProfile?.status).toBe("active");
+    expect(await cacheClient.get(getProfileCacheKey(userId))).not.toBeNull();
+
+    await expect(getAuthenticatedUser(devA.token)).resolves.toBeNull();
+    await expect(getAuthenticatedUser(devB.token)).resolves.toBeNull();
+  });
+
   it("门户 JWT 应拒绝 aud=\"admin\" 跨端穿透，且 Edge middleware 清除失效 Cookie 应属性完整", async () => {
     const userId = uuidv7();
     // 即使在错误配置下使用与门户相同的 JWT_SECRET 签发 aud="admin" 令牌，门户也必须拒绝
@@ -2937,6 +2983,7 @@ describe("v3.0.0 通用 OAuth/OIDC、Webhook 埋点、游标分页、K8s 探针�
     "OAUTH_OIDC_AUTHORIZATION_ENDPOINT",
     "OAUTH_OIDC_TOKEN_ENDPOINT",
     "OAUTH_OIDC_USERINFO_ENDPOINT",
+    "OAUTH_OIDC_JWKS_URI",
     "OAUTH_OIDC_NAME",
     "OAUTH_OIDC_CODE",
     "METRICS_BEARER_TOKEN",
@@ -2944,15 +2991,47 @@ describe("v3.0.0 通用 OAuth/OIDC、Webhook 埋点、游标分页、K8s 探针�
 
   const savedEnv: Partial<Record<(typeof OAUTH_ENV_KEYS)[number], string>> = {};
 
-  function buildUnsignedJwt(payload: Record<string, unknown>): string {
+  const oidcPrimaryKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const oidcWrongKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const oidcPublicJwk = {
+    ...(oidcPrimaryKeys.publicKey.export({ format: "jwk" }) as Record<
+      string,
+      unknown
+    >),
+    kid: "oidc-key-1",
+    use: "sig",
+    alg: "RS256",
+  };
+
+  function buildSignedRs256Jwt(
+    payload: Record<string, unknown>,
+    privateKey: KeyObject = oidcPrimaryKeys.privateKey,
+    kid = "oidc-key-1"
+  ): string {
     const header = Buffer.from(
-      JSON.stringify({ alg: "RS256", typ: "JWT" }),
+      JSON.stringify({ alg: "RS256", typ: "JWT", kid }),
       "utf8"
     ).toString("base64url");
     const body = Buffer.from(JSON.stringify(payload), "utf8").toString(
       "base64url"
     );
-    return `${header}.${body}.fake-signature`;
+    const signingInput = `${header}.${body}`;
+    const signature = createSign("RSA-SHA256")
+      .update(signingInput, "utf8")
+      .sign(privateKey)
+      .toString("base64url");
+    return `${signingInput}.${signature}`;
+  }
+
+  function buildUnsignedAlgNoneJwt(payload: Record<string, unknown>): string {
+    const header = Buffer.from(
+      JSON.stringify({ alg: "none", typ: "JWT" }),
+      "utf8"
+    ).toString("base64url");
+    const body = Buffer.from(JSON.stringify(payload), "utf8").toString(
+      "base64url"
+    );
+    return `${header}.${body}.`;
   }
 
   beforeEach(() => {
@@ -3045,19 +3124,32 @@ describe("v3.0.0 通用 OAuth/OIDC、Webhook 埋点、游标分页、K8s 探针�
         discoveryHits += 1;
         return new Response(
           JSON.stringify({
+            issuer: "https://idp.example.com",
             authorization_endpoint: "https://idp.example.com/oauth2/auth",
             token_endpoint: "https://idp.example.com/oauth2/token",
             userinfo_endpoint: "https://idp.example.com/oauth2/userinfo",
+            jwks_uri: "https://idp.example.com/oauth2/jwks",
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
+      if (url === "https://idp.example.com/oauth2/jwks") {
+        return new Response(JSON.stringify({ keys: [oidcPublicJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url === "https://idp.example.com/oauth2/token") {
+        const nowSec = Math.floor(Date.now() / 1_000);
         return new Response(
           JSON.stringify({
             access_token: "oidc-access-token",
             token_type: "Bearer",
-            id_token: buildUnsignedJwt({
+            id_token: buildSignedRs256Jwt({
+              iss: "https://idp.example.com",
+              aud: "oidc-id-1",
+              iat: nowSec,
+              exp: nowSec + 300,
               sub: "oidc-user-nonce-test",
               email: "nonce@example.com",
               email_verified: true,
@@ -3173,6 +3265,131 @@ describe("v3.0.0 通用 OAuth/OIDC、Webhook 埋点、游标分页、K8s 探针�
     expect(callbackErrRes.headers.get("set-cookie") ?? "").toMatch(
       /Max-Age=0/i
     );
+  });
+
+  it("通用 OIDC 应执行完整 JWKS JWS 验签与 iss/aud/exp 校验，且生产环境拒绝 http:// 端点", async () => {
+    await ensureDatabaseReady();
+    process.env.APP_BASE_URL = "https://portal.example.com";
+    process.env.OAUTH_OIDC_ISSUER = "https://idp-sec.example.com";
+    process.env.OAUTH_OIDC_CLIENT_ID = "oidc-sec-client";
+    process.env.OAUTH_OIDC_CLIENT_SECRET = "oidc-sec-secret";
+
+    let tokenMode:
+      | "valid"
+      | "alg_none"
+      | "wrong_sig"
+      | "wrong_iss"
+      | "wrong_aud"
+      | "expired" = "valid";
+    let activeNonce = "";
+
+    const createOidcFetch = (): typeof fetch => async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (
+        url === "https://idp-sec.example.com/.well-known/openid-configuration"
+      ) {
+        return new Response(
+          JSON.stringify({
+            issuer: "https://idp-sec.example.com",
+            authorization_endpoint: "https://idp-sec.example.com/auth",
+            token_endpoint: "https://idp-sec.example.com/token",
+            jwks_uri: "https://idp-sec.example.com/jwks",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "https://idp-sec.example.com/jwks") {
+        return new Response(JSON.stringify({ keys: [oidcPublicJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://idp-sec.example.com/token") {
+        const nowSec = Math.floor(Date.now() / 1_000);
+        const baseClaims = {
+          iss:
+            tokenMode === "wrong_iss"
+              ? "https://evil-idp.example.com"
+              : "https://idp-sec.example.com",
+          aud: tokenMode === "wrong_aud" ? "other-client" : "oidc-sec-client",
+          iat: nowSec - 60,
+          exp: tokenMode === "expired" ? nowSec - 30 : nowSec + 300,
+          sub: "oidc-verified-user-1",
+          email: "oidc-verified@example.com",
+          email_verified: true,
+          name: "OIDC Verified User",
+          nonce: activeNonce,
+        };
+
+        const idToken =
+          tokenMode === "alg_none"
+            ? buildUnsignedAlgNoneJwt(baseClaims)
+            : tokenMode === "wrong_sig"
+              ? buildSignedRs256Jwt(baseClaims, oidcWrongKeys.privateKey)
+              : buildSignedRs256Jwt(baseClaims, oidcPrimaryKeys.privateKey);
+
+        return new Response(
+          JSON.stringify({
+            access_token: "oidc-sec-access",
+            token_type: "Bearer",
+            id_token: idToken,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const mockFetch = createOidcFetch();
+    const runAttempt = async (mode: typeof tokenMode) => {
+      tokenMode = mode;
+      const flow = await startOAuthFlow({
+        provider: "oidc",
+        mode: "login",
+        fetchFn: mockFetch,
+      });
+      const authUrl = new URL(flow.authorizationUrl);
+      activeNonce = authUrl.searchParams.get("nonce") ?? "";
+      return completeOAuthCallback({
+        provider: "oidc",
+        code: `code-${mode}`,
+        state: authUrl.searchParams.get("state"),
+        stateCookieValue: flow.stateCookieValue,
+        fetchFn: mockFetch,
+      });
+    };
+
+    for (const invalidMode of [
+      "alg_none",
+      "wrong_sig",
+      "wrong_iss",
+      "wrong_aud",
+      "expired",
+    ] as const) {
+      await expect(runAttempt(invalidMode)).rejects.toMatchObject({
+        status: 400,
+        code: "OAUTH_ID_TOKEN_INVALID",
+      });
+    }
+
+    const okOutcome = await runAttempt("valid");
+    expect(okOutcome.mode).toBe("login");
+    if (okOutcome.mode === "login") {
+      expect(okOutcome.user.email).toBe("oidc-verified@example.com");
+      expect(okOutcome.createdNewUser).toBe(true);
+    }
+
+    // 生产环境强制拒绝 http:// OIDC 端点
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV =
+        "production";
+      process.env.OAUTH_OIDC_ISSUER = "http://insecure-idp.example.com";
+      expect(getConfiguredOAuthProviders().find((p) => p.id === "oidc")).toBeUndefined();
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV =
+        prevNodeEnv;
+    }
   });
 
   it("OAuth 防账户劫持安全合并、纯 OAuth 账户拒密登录、解绑防自锁、首次设密与跨账号冲突防护", async () => {

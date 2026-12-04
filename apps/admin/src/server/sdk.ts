@@ -13,8 +13,12 @@ import {
 } from "@account-system/shared/pagination";
 import type { AdminPermission, AdminRole } from "@account-system/shared/types";
 import {
+  createCacheWebhookReplayStore,
   dispatchAccountEvent,
+  verifyWebhookDelivery,
   verifyWebhookSignature,
+  type VerifyWebhookDeliveryParams,
+  type WebhookReplayStore,
 } from "@account-system/shared/webhooks";
 import { ADMIN_BRAND } from "@/lib/config/admin";
 import {
@@ -104,6 +108,7 @@ export {
   createAdminAuthApiHandler,
   createAdminPublicApiHandler,
   createBatchedExportStream,
+  createCacheWebhookReplayStore,
   decodeKeysetCursor,
   dispatchAccountEvent,
   encodeKeysetCursor,
@@ -117,10 +122,13 @@ export {
   recordAuthEventMetric,
   requireAdminRole,
   verifyAdminSessionToken,
+  verifyWebhookDelivery,
   verifyWebhookSignature,
   type AdminAuthHandlerOptions,
   type AdminPermission,
   type AdminRole,
   type AuthenticatedAdmin,
   type RecordAdminAuditLogInput,
+  type VerifyWebhookDeliveryParams,
+  type WebhookReplayStore,
 };

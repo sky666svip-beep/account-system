@@ -21,10 +21,8 @@ import {
   adminAuditRepository,
   type AdminAuditLogFilter,
 } from "@/server/repositories/admin-audit.repository";
-import {
-  portalGovernanceRepository,
-  type GlobalSecurityLogFilter,
-} from "@/server/repositories/portal-governance.repository";
+import { portalAuditQueryRepository } from "@/server/repositories/portal-audit-query.repository";
+import type { GlobalSecurityLogFilter } from "@/server/repositories/portal-governance.shared";
 import type {
   AdminClientContext,
   AuthenticatedAdmin,
@@ -206,7 +204,7 @@ export async function exportGlobalSecurityAuditLogs(params: {
         ? `${UTF8_BOM}${formatCsvRow(SECURITY_AUDIT_CSV_HEADERS)}`
         : undefined,
     fetchBatch: ({ cursor, limit }) =>
-      portalGovernanceRepository.listGlobalSecurityAuditLogsBatch({
+      portalAuditQueryRepository.listGlobalSecurityAuditLogsBatch({
         filter: params.filter,
         cursor,
         limit,

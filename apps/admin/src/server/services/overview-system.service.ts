@@ -29,7 +29,8 @@ import type {
   AdminSecurityLogQueryInput,
 } from "@account-system/shared/validations";
 import { adminAuditRepository } from "@/server/repositories/admin-audit.repository";
-import { portalGovernanceRepository } from "@/server/repositories/portal-governance.repository";
+import { portalAuditQueryRepository } from "@/server/repositories/portal-audit-query.repository";
+import { portalOverviewQueryRepository } from "@/server/repositories/portal-overview-query.repository";
 import type {
   AdminClientContext,
   AuthenticatedAdmin,
@@ -115,7 +116,7 @@ export async function getAdminDashboardOverview(): Promise<AdminDashboardOvervie
   }
 
   const [metrics, recentAdminActions] = await Promise.all([
-    portalGovernanceRepository.getOverviewMetrics(),
+    portalOverviewQueryRepository.getOverviewMetrics(),
     adminAuditRepository.listRecentAdminAuditLogs(10),
   ]);
 
@@ -132,7 +133,7 @@ export async function getAdminDashboardOverview(): Promise<AdminDashboardOvervie
 export async function listGlobalSecurityAuditLogs(
   query: AdminSecurityLogQueryInput
 ): Promise<AdminGlobalSecurityLogListResult> {
-  return portalGovernanceRepository.listGlobalSecurityAuditLogs(query);
+  return portalAuditQueryRepository.listGlobalSecurityAuditLogs(query);
 }
 
 /** 分页查询管理员操作审计日志 */
@@ -149,7 +150,7 @@ async function getCachedTableStats(): Promise<AdminTableStats> {
     return cached;
   }
 
-  const stats = await portalGovernanceRepository.getTableStats();
+  const stats = await portalOverviewQueryRepository.getTableStats();
   await writeJsonShortCache(cacheKey, stats, ADMIN_STATS_CACHE_TTL_SECONDS);
   return stats;
 }

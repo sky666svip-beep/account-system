@@ -29,12 +29,14 @@ import type {
 } from "@account-system/shared/validations";
 import { dispatchAccountEvent } from "@account-system/shared/webhooks";
 import { adminAuditRepository } from "@/server/repositories/admin-audit.repository";
+import { portalAuditQueryRepository } from "@/server/repositories/portal-audit-query.repository";
 import {
   invalidatePortalProfileCache,
-  portalGovernanceRepository,
   type PortalUserWithVersion,
   type RevokedPortalSessionMeta,
-} from "@/server/repositories/portal-governance.repository";
+} from "@/server/repositories/portal-governance.shared";
+import { portalSessionGovernanceRepository } from "@/server/repositories/portal-session-governance.repository";
+import { portalUserGovernanceRepository } from "@/server/repositories/portal-user-governance.repository";
 import type {
   AdminClientContext,
   AuthenticatedAdmin,
@@ -132,7 +134,7 @@ function appendReason(baseDetail: string, reason?: string): string {
 export async function listPortalUsers(
   query: AdminUserListQueryInput
 ): Promise<AdminUserListResult> {
-  return portalGovernanceRepository.listPortalUsers(query);
+  return portalUserGovernanceRepository.listPortalUsers(query);
 }
 
 /** 后台代建 C 端门户用户（支持企业/自定义域名，唯一邮箱冲突返回 409） */
@@ -142,7 +144,7 @@ export async function createPortalUserByAdmin(params: {
   context?: AdminClientContext;
 }): Promise<AdminUserListItem> {
   const normalizedEmail = params.input.email.trim().toLowerCase();
-  const exists = await portalGovernanceRepository.existsByEmail(normalizedEmail);
+  const exists = await portalUserGovernanceRepository.existsByEmail(normalizedEmail);
   if (exists) {
     const message = "该邮箱已被注册，请更换其他邮箱地址";
     throw new AdminServiceError(409, "EMAIL_ALREADY_EXISTS", message, {
@@ -154,7 +156,7 @@ export async function createPortalUserByAdmin(params: {
 
   let created: AdminUserListItem;
   try {
-    created = await portalGovernanceRepository.createPortalUser({
+    created = await portalUserGovernanceRepository.createPortalUser({
       email: normalizedEmail,
       displayName: params.input.displayName,
       passwordHash,
@@ -201,7 +203,7 @@ export async function createPortalUserByAdmin(params: {
 export async function getPortalUserDetail(
   userId: string
 ): Promise<AdminUserDetail> {
-  const detail = await portalGovernanceRepository.findPortalUserDetail(userId);
+  const detail = await portalUserGovernanceRepository.findPortalUserDetail(userId);
   if (!detail) {
     throw new AdminServiceError(404, "USER_NOT_FOUND", "未找到该门户用户");
   }
@@ -218,7 +220,7 @@ export async function updatePortalUserProfileByAdmin(params: {
   input: AdminUpdateUserProfileInput;
   context?: AdminClientContext;
 }): Promise<{ user: PortalUserWithVersion }> {
-  const updated = await portalGovernanceRepository.updatePortalUserProfile(
+  const updated = await portalUserGovernanceRepository.updatePortalUserProfile(
     params.userId,
     params.input
   );
@@ -265,7 +267,7 @@ export async function updatePortalUserStatusByAdmin(params: {
   input: AdminUpdateUserStatusInput;
   context?: AdminClientContext;
 }): Promise<{ user: PortalUserWithVersion; revokedSessionsCount: number }> {
-  const existing = await portalGovernanceRepository.findPortalUserById(
+  const existing = await portalUserGovernanceRepository.findPortalUserById(
     params.userId
   );
   if (!existing) {
@@ -275,7 +277,7 @@ export async function updatePortalUserStatusByAdmin(params: {
   await ensureDatabaseReady();
 
   const { updated, revokedSessions } = await db.transaction(async (tx) => {
-    const updatedUser = await portalGovernanceRepository.updatePortalUserStatus(
+    const updatedUser = await portalUserGovernanceRepository.updatePortalUserStatus(
       params.userId,
       params.input.status,
       tx
@@ -286,7 +288,7 @@ export async function updatePortalUserStatusByAdmin(params: {
 
     const revokedList =
       params.input.status === "disabled"
-        ? await portalGovernanceRepository.revokeAllPortalUserSessions(
+        ? await portalSessionGovernanceRepository.revokeAllPortalUserSessions(
             params.userId,
             tx
           )
@@ -323,7 +325,7 @@ export async function updatePortalUserStatusByAdmin(params: {
           params.input.reason
         ),
       }),
-      portalGovernanceRepository.recordPortalSecurityAuditLog({
+      portalAuditQueryRepository.recordPortalSecurityAuditLog({
         userId: params.userId,
         eventType: "other_sessions_revoked",
         status: "success",
@@ -347,7 +349,7 @@ export async function updatePortalUserStatusByAdmin(params: {
           params.input.reason
         ),
       }),
-      portalGovernanceRepository.recordPortalSecurityAuditLog({
+      portalAuditQueryRepository.recordPortalSecurityAuditLog({
         userId: params.userId,
         eventType: "profile_updated",
         status: "success",
@@ -390,7 +392,7 @@ export async function resetPortalUserPasswordByAdmin(params: {
   input: AdminResetUserPasswordInput;
   context?: AdminClientContext;
 }): Promise<{ reset: true; revokedSessionsCount: number; message: string }> {
-  const existing = await portalGovernanceRepository.findPortalUserById(
+  const existing = await portalUserGovernanceRepository.findPortalUserById(
     params.userId
   );
   if (!existing) {
@@ -402,7 +404,7 @@ export async function resetPortalUserPasswordByAdmin(params: {
 
   const { updated, revokedSessions } = await db.transaction(async (tx) => {
     const updatedUser =
-      await portalGovernanceRepository.resetPortalUserPassword(
+      await portalUserGovernanceRepository.resetPortalUserPassword(
         params.userId,
         newPasswordHash,
         tx
@@ -412,7 +414,7 @@ export async function resetPortalUserPasswordByAdmin(params: {
     }
 
     const revokedList =
-      await portalGovernanceRepository.revokeAllPortalUserSessions(
+      await portalSessionGovernanceRepository.revokeAllPortalUserSessions(
         params.userId,
         tx
       );
@@ -440,7 +442,7 @@ export async function resetPortalUserPasswordByAdmin(params: {
         params.input.reason
       ),
     }),
-    portalGovernanceRepository.recordPortalSecurityAuditLog({
+    portalAuditQueryRepository.recordPortalSecurityAuditLog({
       userId: params.userId,
       eventType: "password_reset",
       status: "success",
@@ -476,7 +478,7 @@ export async function revokePortalUserSingleSessionByAdmin(params: {
   sessionId: string;
   context?: AdminClientContext;
 }): Promise<{ revokedId: string; message: string }> {
-  const user = await portalGovernanceRepository.findPortalUserById(
+  const user = await portalUserGovernanceRepository.findPortalUserById(
     params.userId
   );
   if (!user) {
@@ -484,7 +486,7 @@ export async function revokePortalUserSingleSessionByAdmin(params: {
   }
 
   const targetSession =
-    await portalGovernanceRepository.findPortalUserSessionById(
+    await portalSessionGovernanceRepository.findPortalUserSessionById(
       params.userId,
       params.sessionId
     );
@@ -500,7 +502,7 @@ export async function revokePortalUserSingleSessionByAdmin(params: {
     );
   }
 
-  const revoked = await portalGovernanceRepository.revokePortalUserSessionById(
+  const revoked = await portalSessionGovernanceRepository.revokePortalUserSessionById(
     params.userId,
     params.sessionId
   );
@@ -528,7 +530,7 @@ export async function revokePortalUserSingleSessionByAdmin(params: {
       userAgent: params.context?.userAgent,
       detail: `强制下线用户 ${user.email} 的单台设备：${targetSession.deviceLabel} (${targetSession.ipAddress})`,
     }),
-    portalGovernanceRepository.recordPortalSecurityAuditLog({
+    portalAuditQueryRepository.recordPortalSecurityAuditLog({
       userId: params.userId,
       eventType: "session_revoked",
       status: "success",
@@ -550,7 +552,7 @@ export async function revokeAllPortalUserSessionsByAdmin(params: {
   userId: string;
   context?: AdminClientContext;
 }): Promise<{ revokedCount: number; sessionVersion: number; message: string }> {
-  const existing = await portalGovernanceRepository.findPortalUserById(
+  const existing = await portalUserGovernanceRepository.findPortalUserById(
     params.userId
   );
   if (!existing) {
@@ -561,7 +563,7 @@ export async function revokeAllPortalUserSessionsByAdmin(params: {
 
   const { updated, revokedSessions } = await db.transaction(async (tx) => {
     const updatedUser =
-      await portalGovernanceRepository.bumpPortalUserSessionVersion(
+      await portalUserGovernanceRepository.bumpPortalUserSessionVersion(
         params.userId,
         tx
       );
@@ -570,7 +572,7 @@ export async function revokeAllPortalUserSessionsByAdmin(params: {
     }
 
     const revokedList =
-      await portalGovernanceRepository.revokeAllPortalUserSessions(
+      await portalSessionGovernanceRepository.revokeAllPortalUserSessions(
         params.userId,
         tx
       );
@@ -595,7 +597,7 @@ export async function revokeAllPortalUserSessionsByAdmin(params: {
       userAgent: params.context?.userAgent,
       detail: `强制下线用户 ${updated.email} 全部活跃会话（共 ${revokedSessions.length} 条），会话版本升级至 v${updated.sessionVersion}`,
     }),
-    portalGovernanceRepository.recordPortalSecurityAuditLog({
+    portalAuditQueryRepository.recordPortalSecurityAuditLog({
       userId: params.userId,
       eventType: "other_sessions_revoked",
       status: "success",
@@ -637,7 +639,7 @@ export async function batchUpdatePortalUsersStatusByAdmin(params: {
   const { updatedUsers, skippedCount, failures, revokedSessions } =
     await db.transaction(async (tx) => {
       const existingUsers =
-        await portalGovernanceRepository.findPortalUsersByIds(targetIds, tx);
+        await portalUserGovernanceRepository.findPortalUsersByIds(targetIds, tx);
       const existingMap = new Map(existingUsers.map((user) => [user.id, user]));
 
       const missingFailures: AdminBatchOperationFailure[] = [];
@@ -673,7 +675,7 @@ export async function batchUpdatePortalUsersStatusByAdmin(params: {
       }
 
       const updated =
-        await portalGovernanceRepository.batchUpdatePortalUsersStatus(
+        await portalUserGovernanceRepository.batchUpdatePortalUsersStatus(
           toUpdateIds,
           targetStatus,
           tx
@@ -681,7 +683,7 @@ export async function batchUpdatePortalUsersStatusByAdmin(params: {
 
       const revoked =
         targetStatus === "disabled"
-          ? await portalGovernanceRepository.batchRevokeAllPortalUsersSessions(
+          ? await portalSessionGovernanceRepository.batchRevokeAllPortalUsersSessions(
               toUpdateIds,
               tx
             )
@@ -726,7 +728,7 @@ export async function batchUpdatePortalUsersStatusByAdmin(params: {
         params.input.reason
       ),
     }),
-    portalGovernanceRepository.recordPortalSecurityAuditLogsBatch(
+    portalAuditQueryRepository.recordPortalSecurityAuditLogsBatch(
       updatedUsers.map((user) => {
         const userRevoked = revokedCountByUser.get(user.id) ?? 0;
         return {
@@ -798,7 +800,7 @@ export async function batchRevokePortalUsersSessionsByAdmin(params: {
   const { updatedUsers, failures, revokedSessions } = await db.transaction(
     async (tx) => {
       const existingUsers =
-        await portalGovernanceRepository.findPortalUsersByIds(targetIds, tx);
+        await portalUserGovernanceRepository.findPortalUsersByIds(targetIds, tx);
       const existingSet = new Set(existingUsers.map((user) => user.id));
 
       const missingFailures: AdminBatchOperationFailure[] = [];
@@ -827,12 +829,12 @@ export async function batchRevokePortalUsersSessionsByAdmin(params: {
       }
 
       const updated =
-        await portalGovernanceRepository.batchBumpPortalUsersSessionVersion(
+        await portalUserGovernanceRepository.batchBumpPortalUsersSessionVersion(
           affectedIds,
           tx
         );
       const revoked =
-        await portalGovernanceRepository.batchRevokeAllPortalUsersSessions(
+        await portalSessionGovernanceRepository.batchRevokeAllPortalUsersSessions(
           affectedIds,
           tx
         );
@@ -875,7 +877,7 @@ export async function batchRevokePortalUsersSessionsByAdmin(params: {
         params.input.reason
       ),
     }),
-    portalGovernanceRepository.recordPortalSecurityAuditLogsBatch(
+    portalAuditQueryRepository.recordPortalSecurityAuditLogsBatch(
       updatedUsers.map((user) => {
         const userRevoked = revokedCountByUser.get(user.id) ?? 0;
         return {

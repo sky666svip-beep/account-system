@@ -4,11 +4,14 @@ import {
   Google,
   OAuth2Client,
   OAuth2Tokens,
-  decodeIdToken,
   generateCodeVerifier,
   generateState,
 } from "arctic";
-import { getAuthCookieName } from "@account-system/shared/auth/jwt";
+import {
+  getAuthCookieName,
+  verifyOidcIdToken,
+  type OidcJwkSet,
+} from "@account-system/shared/auth/jwt";
 import { DomainServiceError } from "@account-system/shared/http";
 import type {
   OAuthProvider,
@@ -24,6 +27,9 @@ export const OAUTH_STATE_MAX_AGE_SECONDS = 600;
 const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const INVALID_HOST_CHAR_PATTERN = /[\s/@\\]/;
 const OIDC_DISCOVERY_TTL_MS = 60 * 60 * 1_000;
+const OIDC_JWKS_TTL_MS = 10 * 60 * 1_000;
+const GOOGLE_ISSUERS = ["https://accounts.google.com", "accounts.google.com"];
+const GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs";
 const DEV_FALLBACK_STATE_SECRET =
   "dev-fallback-oauth-state-secret-key-at-least-32-bytes";
 
@@ -44,14 +50,23 @@ export interface ConfiguredOAuthProvider {
   authorizationEndpoint?: string;
   tokenEndpoint?: string;
   userinfoEndpoint?: string;
+  jwksUri?: string;
   scopes: string[];
 }
 
 /** OIDC Discovery 端点缓存项 */
 interface OidcDiscoveryEndpoints {
+  issuer?: string;
   authorizationEndpoint: string;
   tokenEndpoint: string;
   userinfoEndpoint?: string;
+  jwksUri?: string;
+  expiresAt: number;
+}
+
+/** OIDC JWKS 公钥集缓存项 */
+interface OidcJwksCacheEntry {
+  jwks: OidcJwkSet;
   expiresAt: number;
 }
 
@@ -78,10 +93,12 @@ export interface OAuthExternalProfile {
 }
 
 const oidcDiscoveryCache = new Map<string, OidcDiscoveryEndpoints>();
+const oidcJwksCache = new Map<string, OidcJwksCacheEntry>();
 
-/** 清空 OIDC Discovery 内存缓存（仅供单元测试隔离） */
+/** 清空 OIDC Discovery 与 JWKS 内存缓存（仅供单元测试隔离） */
 export function clearOidcDiscoveryCacheForTest(): void {
   oidcDiscoveryCache.clear();
+  oidcJwksCache.clear();
 }
 
 /** 判断用户是否拥有可用的本地密码（排除纯 OAuth 哨兵哈希） */
@@ -114,6 +131,29 @@ function isValidHttpUrl(raw: string | undefined): raw is string {
   }
   try {
     const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 校验 OAuth / OIDC 外部端点 URL 合法性：
+ * - 禁止携带内嵌认证凭据（username/password）
+ * - 生产环境（NODE_ENV=production）严格强制 https://，非生产环境兼容 http:// 本地联调与单测
+ */
+function isValidOAuthEndpointUrl(raw: string | undefined): raw is string {
+  if (!raw) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (process.env.NODE_ENV === "production") {
+      return parsed.protocol === "https:";
+    }
     return parsed.protocol === "http:" || parsed.protocol === "https:";
   } catch {
     return false;
@@ -239,9 +279,11 @@ export function getConfiguredOAuthProviders(): ConfiguredOAuthProvider[] {
       name: "Google",
       clientId: googleClientId,
       clientSecret: googleClientSecret,
+      issuer: "https://accounts.google.com",
       authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
       tokenEndpoint: "https://oauth2.googleapis.com/token",
       userinfoEndpoint: "https://openidconnect.googleapis.com/v1/userinfo",
+      jwksUri: GOOGLE_JWKS_URI,
       scopes: ["openid", "profile", "email"],
     });
   }
@@ -252,10 +294,12 @@ export function getConfiguredOAuthProviders(): ConfiguredOAuthProvider[] {
   const oidcAuthEndpoint = readTrimmedEnv("OAUTH_OIDC_AUTHORIZATION_ENDPOINT");
   const oidcTokenEndpoint = readTrimmedEnv("OAUTH_OIDC_TOKEN_ENDPOINT");
   const oidcUserinfoEndpoint = readTrimmedEnv("OAUTH_OIDC_USERINFO_ENDPOINT");
+  const oidcJwksUri = readTrimmedEnv("OAUTH_OIDC_JWKS_URI");
 
   const hasValidOidcEndpoints =
-    isValidHttpUrl(oidcIssuer) ||
-    (isValidHttpUrl(oidcAuthEndpoint) && isValidHttpUrl(oidcTokenEndpoint));
+    isValidOAuthEndpointUrl(oidcIssuer) ||
+    (isValidOAuthEndpointUrl(oidcAuthEndpoint) &&
+      isValidOAuthEndpointUrl(oidcTokenEndpoint));
 
   if (oidcClientId && oidcClientSecret && hasValidOidcEndpoints) {
     const rawCode = readTrimmedEnv("OAUTH_OIDC_CODE")?.toLowerCase();
@@ -278,18 +322,19 @@ export function getConfiguredOAuthProviders(): ConfiguredOAuthProvider[] {
       name: resolvedName,
       clientId: oidcClientId,
       clientSecret: oidcClientSecret,
-      issuer: isValidHttpUrl(oidcIssuer)
+      issuer: isValidOAuthEndpointUrl(oidcIssuer)
         ? oidcIssuer.replace(/\/+$/, "")
         : undefined,
-      authorizationEndpoint: isValidHttpUrl(oidcAuthEndpoint)
+      authorizationEndpoint: isValidOAuthEndpointUrl(oidcAuthEndpoint)
         ? oidcAuthEndpoint
         : undefined,
-      tokenEndpoint: isValidHttpUrl(oidcTokenEndpoint)
+      tokenEndpoint: isValidOAuthEndpointUrl(oidcTokenEndpoint)
         ? oidcTokenEndpoint
         : undefined,
-      userinfoEndpoint: isValidHttpUrl(oidcUserinfoEndpoint)
+      userinfoEndpoint: isValidOAuthEndpointUrl(oidcUserinfoEndpoint)
         ? oidcUserinfoEndpoint
         : undefined,
+      jwksUri: isValidOAuthEndpointUrl(oidcJwksUri) ? oidcJwksUri : undefined,
       scopes: scopes.length > 0 ? scopes : ["openid", "profile", "email"],
     });
   }
@@ -442,36 +487,43 @@ export async function resolveOidcEndpoints(
   provider: ConfiguredOAuthProvider,
   fetchFn: OAuthFetchFn = fetch
 ): Promise<{
+  issuer?: string;
   authorizationEndpoint: string;
   tokenEndpoint: string;
   userinfoEndpoint?: string;
+  jwksUri?: string;
 }> {
   if (provider.kind !== "oidc") {
     return {
+      issuer: provider.issuer,
       authorizationEndpoint: provider.authorizationEndpoint!,
       tokenEndpoint: provider.tokenEndpoint!,
       userinfoEndpoint: provider.userinfoEndpoint,
+      jwksUri: provider.jwksUri,
     };
   }
 
   if (
     provider.authorizationEndpoint &&
     provider.tokenEndpoint &&
-    (provider.userinfoEndpoint || !provider.issuer)
+    (provider.userinfoEndpoint || !provider.issuer) &&
+    (provider.jwksUri || !provider.issuer)
   ) {
     return {
+      issuer: provider.issuer,
       authorizationEndpoint: provider.authorizationEndpoint,
       tokenEndpoint: provider.tokenEndpoint,
       userinfoEndpoint: provider.userinfoEndpoint,
+      jwksUri: provider.jwksUri,
     };
   }
 
   const issuer = provider.issuer;
-  if (!issuer) {
+  if (!issuer || !isValidOAuthEndpointUrl(issuer)) {
     throw new DomainServiceError(
       500,
       "OAUTH_PROVIDER_MISCONFIGURED",
-      "通用 OIDC 缺少 Issuer 或完整端点配置"
+      "通用 OIDC 缺少合法的 Issuer 或完整端点配置"
     );
   }
 
@@ -479,10 +531,12 @@ export async function resolveOidcEndpoints(
   const cached = oidcDiscoveryCache.get(issuer);
   if (cached && cached.expiresAt > now) {
     return {
+      issuer: cached.issuer ?? issuer,
       authorizationEndpoint:
         provider.authorizationEndpoint ?? cached.authorizationEndpoint,
       tokenEndpoint: provider.tokenEndpoint ?? cached.tokenEndpoint,
       userinfoEndpoint: provider.userinfoEndpoint ?? cached.userinfoEndpoint,
+      jwksUri: provider.jwksUri ?? cached.jwksUri,
     };
   }
 
@@ -521,6 +575,16 @@ export async function resolveOidcEndpoints(
     );
   }
 
+  const docIssuer =
+    typeof doc.issuer === "string" ? doc.issuer.trim().replace(/\/+$/, "") : "";
+  if (docIssuer && docIssuer !== issuer) {
+    throw new DomainServiceError(
+      502,
+      "OAUTH_DISCOVERY_FAILED",
+      "OIDC 发现文档 Issuer 与配置不一致"
+    );
+  }
+
   const authorizationEndpoint =
     provider.authorizationEndpoint ??
     (typeof doc.authorization_endpoint === "string"
@@ -534,30 +598,40 @@ export async function resolveOidcEndpoints(
     (typeof doc.userinfo_endpoint === "string"
       ? doc.userinfo_endpoint
       : undefined);
+  const jwksUri =
+    provider.jwksUri ??
+    (typeof doc.jwks_uri === "string" ? doc.jwks_uri : undefined);
 
   if (
-    !isValidHttpUrl(authorizationEndpoint) ||
-    !isValidHttpUrl(tokenEndpoint) ||
-    (userinfoEndpoint !== undefined && !isValidHttpUrl(userinfoEndpoint))
+    !isValidOAuthEndpointUrl(authorizationEndpoint) ||
+    !isValidOAuthEndpointUrl(tokenEndpoint) ||
+    (userinfoEndpoint !== undefined &&
+      !isValidOAuthEndpointUrl(userinfoEndpoint)) ||
+    (jwksUri !== undefined && !isValidOAuthEndpointUrl(jwksUri))
   ) {
     throw new DomainServiceError(
       502,
       "OAUTH_DISCOVERY_FAILED",
-      "OIDC 发现文档缺少合法的授权或令牌端点"
+      "OIDC 发现文档缺少合法的授权、令牌或 JWKS 端点"
     );
   }
 
+  const resolvedIssuer = docIssuer || issuer;
   oidcDiscoveryCache.set(issuer, {
+    issuer: resolvedIssuer,
     authorizationEndpoint,
     tokenEndpoint,
     userinfoEndpoint,
+    jwksUri,
     expiresAt: now + OIDC_DISCOVERY_TTL_MS,
   });
 
   return {
+    issuer: resolvedIssuer,
     authorizationEndpoint,
     tokenEndpoint,
     userinfoEndpoint,
+    jwksUri,
   };
 }
 
@@ -793,20 +867,158 @@ function normalizeEmail(raw: unknown): string | null {
   return trimmed;
 }
 
-function tryExtractIdTokenClaims(
-  tokens: OAuth2Tokens
-): Record<string, unknown> | null {
+async function fetchOidcJwks(
+  jwksUri: string,
+  fetchFn: OAuthFetchFn,
+  forceRefresh = false
+): Promise<{ jwks: OidcJwkSet; fromCache: boolean }> {
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = oidcJwksCache.get(jwksUri);
+    if (cached && cached.expiresAt > now) {
+      return { jwks: cached.jwks, fromCache: true };
+    }
+  }
+
+  let response: Response;
+  try {
+    response = await fetchFn(jwksUri, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch {
+    throw new DomainServiceError(
+      502,
+      "OAUTH_DISCOVERY_FAILED",
+      "无法访问 OIDC 公钥集（JWKS）端点"
+    );
+  }
+
+  if (!response.ok) {
+    throw new DomainServiceError(
+      502,
+      "OAUTH_DISCOVERY_FAILED",
+      "OIDC 公钥集（JWKS）端点返回异常状态码"
+    );
+  }
+
+  let doc: unknown;
+  try {
+    doc = await response.json();
+  } catch {
+    throw new DomainServiceError(
+      502,
+      "OAUTH_DISCOVERY_FAILED",
+      "OIDC 公钥集（JWKS）响应格式无效"
+    );
+  }
+
+  const keys =
+    typeof doc === "object" && doc !== null
+      ? (doc as { keys?: unknown }).keys
+      : undefined;
+  if (!Array.isArray(keys) || keys.length === 0) {
+    throw new DomainServiceError(
+      502,
+      "OAUTH_DISCOVERY_FAILED",
+      "OIDC 公钥集（JWKS）为空或格式无效"
+    );
+  }
+
+  const jwks: OidcJwkSet = {
+    keys: keys as Array<Record<string, unknown>>,
+  };
+  oidcJwksCache.set(jwksUri, {
+    jwks,
+    expiresAt: now + OIDC_JWKS_TTL_MS,
+  });
+
+  return { jwks, fromCache: false };
+}
+
+function tryExtractRawIdToken(tokens: OAuth2Tokens): string | null {
   try {
     const rawIdToken = tokens.idToken();
-    if (!rawIdToken) {
-      return null;
-    }
-    const decoded = decodeIdToken(rawIdToken);
-    return typeof decoded === "object" && decoded !== null
-      ? (decoded as Record<string, unknown>)
+    return typeof rawIdToken === "string" && rawIdToken.trim()
+      ? rawIdToken.trim()
       : null;
   } catch {
     return null;
+  }
+}
+
+function isJwksNoMatchingKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ERR_JWKS_NO_MATCHING_KEY"
+  );
+}
+
+async function verifyAndExtractIdTokenClaims(params: {
+  provider: ConfiguredOAuthProvider;
+  rawIdToken: string;
+  jwksUri?: string;
+  issuer?: string;
+  fetchFn: OAuthFetchFn;
+}): Promise<Record<string, unknown>> {
+  if (!params.jwksUri) {
+    throw new DomainServiceError(
+      502,
+      "OAUTH_ID_TOKEN_UNVERIFIABLE",
+      "第三方身份提供商缺少 JWKS 验签端点，已拒绝未验签身份令牌"
+    );
+  }
+
+  const expectedIssuer =
+    params.provider.kind === "google"
+      ? GOOGLE_ISSUERS
+      : (params.issuer ?? params.provider.issuer);
+
+  const attemptVerify = async (forceRefresh: boolean) => {
+    const { jwks, fromCache } = await fetchOidcJwks(
+      params.jwksUri!,
+      params.fetchFn,
+      forceRefresh
+    );
+    try {
+      return await verifyOidcIdToken({
+        idToken: params.rawIdToken,
+        jwks,
+        issuer: expectedIssuer,
+        audience: params.provider.clientId,
+      });
+    } catch (error) {
+      if (fromCache && isJwksNoMatchingKeyError(error)) {
+        const refreshed = await fetchOidcJwks(
+          params.jwksUri!,
+          params.fetchFn,
+          true
+        );
+        return verifyOidcIdToken({
+          idToken: params.rawIdToken,
+          jwks: refreshed.jwks,
+          issuer: expectedIssuer,
+          audience: params.provider.clientId,
+        });
+      }
+      throw error;
+    }
+  };
+
+  try {
+    return await attemptVerify(false);
+  } catch (error) {
+    if (error instanceof DomainServiceError) {
+      throw error;
+    }
+    throw new DomainServiceError(
+      400,
+      "OAUTH_ID_TOKEN_INVALID",
+      "第三方身份令牌签名或声明校验未通过，请重新发起登录"
+    );
   }
 }
 
@@ -941,11 +1153,22 @@ async function fetchOidcOrGoogleProfile(params: {
   tokens: OAuth2Tokens;
   expectedNonce: string;
   userinfoEndpoint?: string;
+  jwksUri?: string;
+  issuer?: string;
   fetchFn: OAuthFetchFn;
 }): Promise<OAuthExternalProfile> {
-  const idClaims = tryExtractIdTokenClaims(params.tokens);
+  const rawIdToken = tryExtractRawIdToken(params.tokens);
+  const idClaims = rawIdToken
+    ? await verifyAndExtractIdTokenClaims({
+        provider: params.provider,
+        rawIdToken,
+        jwksUri: params.jwksUri,
+        issuer: params.issuer,
+        fetchFn: params.fetchFn,
+      })
+    : null;
 
-  // 若返回了 OIDC ID Token，强制校验 nonce 防重放注入
+  // 若返回了 OIDC ID Token，验签通过后强制校验 nonce 防重放注入
   if (idClaims) {
     const claimNonce =
       typeof idClaims.nonce === "string" ? idClaims.nonce : "";
@@ -1068,6 +1291,8 @@ export async function exchangeOAuthCodeAndFetchProfile(params: {
     tokens,
     expectedNonce: params.expectedNonce,
     userinfoEndpoint: endpoints.userinfoEndpoint,
+    jwksUri: endpoints.jwksUri,
+    issuer: endpoints.issuer ?? params.provider.issuer,
     fetchFn: effectiveFetch,
   });
 }

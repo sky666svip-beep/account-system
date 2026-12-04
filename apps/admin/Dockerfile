@@ -67,3 +67,50 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
   CMD wget -qO- http://127.0.0.1:3001/api/ready || exit 1
 
 CMD ["node", "apps/admin/server.js"]
+
+# 阶段 5：仅安装 @account-system/shared 生产依赖（零 Next/React/dev 依赖，供独立 Worker 复用）
+FROM base AS worker-deps
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/shared/package.json ./packages/shared/package.json
+COPY apps/portal/package.json ./apps/portal/package.json
+COPY apps/admin/package.json ./apps/admin/package.json
+RUN pnpm install --frozen-lockfile --prod --filter @account-system/shared...
+
+# 阶段 6：使用 esbuild 将 Webhook Worker 与定时清理脚本打包为轻量单文件 ESM 产物
+FROM builder AS worker-builder
+WORKDIR /app
+RUN mkdir -p /app/packages/shared/dist \
+  && pnpm exec esbuild packages/shared/src/webhooks/worker.ts \
+    --bundle \
+    --platform=node \
+    --format=esm \
+    --packages=external \
+    --outfile=/app/packages/shared/dist/webhook-worker.mjs \
+  && pnpm exec esbuild packages/shared/src/db/cleanup.ts \
+    --bundle \
+    --platform=node \
+    --format=esm \
+    --packages=external \
+    --outfile=/app/packages/shared/dist/db-cleanup.mjs
+
+# 阶段 7：精简生产 Webhook Worker 与数据清理运行镜像（非 root 用户，零 dev 依赖）
+FROM node:22-alpine AS worker
+WORKDIR /app
+
+ENV NODE_ENV=production
+
+RUN apk add --no-cache libc6-compat \
+  && addgroup --system --gid 1001 nodejs \
+  && adduser --system --uid 1001 nextjs
+
+COPY --from=worker-deps --chown=nextjs:nodejs /app/package.json ./package.json
+COPY --from=worker-deps --chown=nextjs:nodejs /app/node_modules ./node_modules
+COPY --from=worker-deps --chown=nextjs:nodejs /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=worker-deps --chown=nextjs:nodejs /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=worker-builder --chown=nextjs:nodejs /app/packages/shared/dist/webhook-worker.mjs ./packages/shared/dist/webhook-worker.mjs
+COPY --from=worker-builder --chown=nextjs:nodejs /app/packages/shared/dist/db-cleanup.mjs ./packages/shared/dist/db-cleanup.mjs
+
+USER nextjs
+
+CMD ["node", "packages/shared/dist/webhook-worker.mjs"]

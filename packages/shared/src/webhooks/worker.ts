@@ -157,7 +157,9 @@ async function main(): Promise<void> {
 
 const isDirectExecution =
   process.argv[1] !== undefined &&
-  process.argv[1].replace(/\\/g, "/").endsWith("webhooks/worker.ts");
+  /((?:webhooks\/worker\.ts)|(?:webhook-worker\.m?js))$/.test(
+    process.argv[1].replace(/\\/g, "/")
+  );
 
 if (isDirectExecution) {
   main().catch((error) => {

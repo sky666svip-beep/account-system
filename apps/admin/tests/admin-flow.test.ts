@@ -12,6 +12,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import {
   signSessionToken,
@@ -62,6 +63,7 @@ import {
   signAdminSessionToken,
   verifyAdminSessionToken,
 } from "@/server/auth/admin-jwt";
+import { getAuthenticatedAdmin } from "@/server/services/admin-auth.service";
 import { GET as healthGet } from "@/app/api/health/route";
 import { GET as liveGet } from "@/app/api/live/route";
 import { GET as readyGet } from "@/app/api/ready/route";
@@ -2160,7 +2162,7 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       getLocalizedApiError("UNKNOWN_CUSTOM_CODE", "Safe English fallback", "en")
     ).toBe("Safe English fallback");
 
-    // 校验 getLocalizedPreflightMessage 覆盖全量 17 项预检码（含 v3 新增 Webhook 预检码）
+    // 校验 getLocalizedPreflightMessage 覆盖全量 20 项预检码（含新增运维与弱口令告警预检码）
     const allPreflightCodes: readonly PreflightCodeKey[] = [
       "JWT_SECRET_TOO_SHORT",
       "JWT_SECRET_PLACEHOLDER",
@@ -2179,6 +2181,9 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       "SMTP_PASS_PLACEHOLDER",
       "WEBHOOK_ALLOW_PRIVATE_URLS_IN_PRODUCTION",
       "WEBHOOK_ENCRYPTION_KEY_WEAK",
+      "METRICS_BEARER_TOKEN_WEAK",
+      "HTTPS_WITHOUT_TRUST_PROXY",
+      "ADMIN_INIT_PASSWORD_DEFAULT",
     ];
     for (const code of allPreflightCodes) {
       const zhMsg = getLocalizedPreflightMessage(code, "__raw__", "zh");
@@ -4028,6 +4033,51 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
         process.env.METRICS_BEARER_TOKEN = prevMetricsToken;
       }
       resetServerEnvCache();
+    }
+  });
+
+  it("Redis 异常导致黑名单校验失败时，getAuthenticatedAdmin 应优雅降级直连 DB 核验并拦截已吊销会话", async () => {
+    const adminRow = await db
+      .select({ id: adminUsers.id, role: adminUsers.role, sessionVersion: adminUsers.sessionVersion })
+      .from(adminUsers)
+      .where(eq(adminUsers.email, DEMO_ADMIN_SEED.email))
+      .limit(1);
+    const superAdmin = adminRow[0];
+    expect(superAdmin).toBeTruthy();
+
+    const signed = await signAdminSessionToken({
+      adminId: superAdmin.id,
+      sessionVersion: superAdmin.sessionVersion,
+      role: superAdmin.role,
+    });
+    await db.insert(adminSessions).values({
+      id: signed.jti,
+      adminId: superAdmin.id,
+      sessionVersion: superAdmin.sessionVersion,
+      ipAddress: "127.0.0.1",
+      userAgent: "Vitest",
+      deviceLabel: "Vitest Runner",
+      deviceType: "desktop",
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    const existsSpy = vi
+      .spyOn(cacheClient, "exists")
+      .mockRejectedValue(new Error("Redis unavailable"));
+
+    try {
+      const authed = await getAuthenticatedAdmin(signed.token);
+      expect(authed?.id).toBe(superAdmin.id);
+      expect(authed?.sessionId).toBe(signed.jti);
+
+      await db
+        .update(adminSessions)
+        .set({ revokedAt: new Date() })
+        .where(eq(adminSessions.id, signed.jti));
+
+      await expect(getAuthenticatedAdmin(signed.token)).resolves.toBeNull();
+    } finally {
+      existsSpy.mockRestore();
     }
   });
 });

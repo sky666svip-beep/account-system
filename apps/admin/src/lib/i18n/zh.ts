@@ -674,6 +674,12 @@ export const zhDictionary: AdminDictionary = {
         "生产环境已开启 WEBHOOK_ALLOW_PRIVATE_URLS=true，将允许 Webhook 访问 HTTP 与私有内网地址，存在 SSRF 风险",
       WEBHOOK_ENCRYPTION_KEY_WEAK:
         "WEBHOOK_ENCRYPTION_KEY 长度不足 32 字节或命中占位弱密钥，请替换为随机高熵密钥",
+      METRICS_BEARER_TOKEN_WEAK:
+        "METRICS_BEARER_TOKEN 长度不足 32 字节或命中占位弱密钥，请替换为随机高熵令牌",
+      HTTPS_WITHOUT_TRUST_PROXY:
+        "生产环境 APP_BASE_URL 为 https:// 但 TRUST_PROXY 未开启；若部署在反向代理后，请设为 true 避免全员共享 127.0.0.1 限流桶与 CSRF 失配",
+      ADMIN_INIT_PASSWORD_DEFAULT:
+        "检测到生产环境 ADMIN_INIT_PASSWORD 为默认或弱口令，请立即替换为强密码并在初始化后清理",
     },
     preflightUnknownIssue: "检测到环境配置合规异常，请核查对应环境变量",
     cleanupTitle: "历史数据分批清理",

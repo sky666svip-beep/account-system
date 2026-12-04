@@ -104,6 +104,12 @@ const serverEnvSchema = z.object({
     ),
   DB_POOL_MAX: z.coerce.number().int().min(1).max(200).default(20),
   DB_PREPARE: z.boolean().default(true),
+  DB_STATEMENT_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(300_000)
+    .default(15_000),
   TRUST_PROXY: z.boolean().default(false),
   ALLOWED_ORIGINS: z.array(z.string()).default([]),
   ARGON2_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(16),
@@ -149,6 +155,7 @@ function computeEnvFingerprint(envSource: NodeJS.ProcessEnv): string {
     envSource.CACHE_KEY_PREFIX ?? "",
     envSource.DB_POOL_MAX ?? "",
     envSource.DB_PREPARE ?? "",
+    envSource.DB_STATEMENT_TIMEOUT_MS ?? "",
     envSource.TRUST_PROXY ?? "",
     envSource.ALLOWED_ORIGINS ?? "",
     envSource.ARGON2_MAX_CONCURRENCY ?? "",
@@ -180,6 +187,9 @@ function buildServerEnvInput(envSource: NodeJS.ProcessEnv) {
       "acct",
     DB_POOL_MAX: emptyToUndefined(envSource.DB_POOL_MAX),
     DB_PREPARE: parseBooleanEnv(envSource.DB_PREPARE, true),
+    DB_STATEMENT_TIMEOUT_MS: emptyToUndefined(
+      envSource.DB_STATEMENT_TIMEOUT_MS
+    ),
     TRUST_PROXY: parseBooleanEnv(envSource.TRUST_PROXY, false),
     ALLOWED_ORIGINS: [...parseAllowedOrigins(envSource.ALLOWED_ORIGINS)],
     ARGON2_MAX_CONCURRENCY: emptyToUndefined(envSource.ARGON2_MAX_CONCURRENCY),

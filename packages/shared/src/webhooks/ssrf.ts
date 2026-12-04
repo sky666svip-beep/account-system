@@ -1,7 +1,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { getServerEnv } from "../config/env";
-import { DomainServiceError } from "../http/api-boundary";
+import { DomainServiceError } from "../http/errors";
 
 const MAX_WEBHOOK_URL_LENGTH = 512;
 const BLOCKED_HOSTNAMES = new Set([

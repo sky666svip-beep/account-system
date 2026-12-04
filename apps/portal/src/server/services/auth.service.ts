@@ -34,7 +34,6 @@ import {
   checkLoginRateLimit,
   checkRegisterRateLimit,
   checkResetPasswordRateLimit,
-  getCacheMode,
 } from "@account-system/shared/cache";
 import {
   db,
@@ -790,10 +789,10 @@ export async function isTokenRevoked(jti: string): Promise<boolean> {
 
 /**
  * 服务端完整鉴权校验：
- * 1. 验证 HS256 JWT 签名、有效期与 aud="portal" 受众隔离
+ * 1. 验证 HS256 JWT 签名、有效期与严格 aud="portal" 受众隔离
  * 2. 检查 Redis jti 登出/远程下线黑名单（Redis 异常时降级直连 DB 校验）
- * 3. 仅在跨进程共享的 Redis 缓存模式下命中/回填资料缓存；memory 模式下直走单次 LEFT JOIN 联查数据库，确保跨端禁用/强踢即时生效
- * 4. 校验账户启用状态与 sessionVersion，异步触发 5 分钟写削峰刷新活跃时间
+ * 3. 统一通过单次 LEFT JOIN 联查确认用户状态、sessionVersion 与 user_sessions 记录存在且未吊销/未过期（彻底杜绝缓存命中绕过单端吊销与游离令牌）
+ * 4. 异步触发 5 分钟写削峰刷新当前设备最近活跃时间
  */
 export async function getAuthenticatedUser(
   token: string | undefined | null
@@ -822,45 +821,34 @@ export async function getAuthenticatedUser(
     );
   }
 
-  // 进程内 memory 缓存无法在门户与管理后台独立进程间共享，鉴权路径仅在共享 Redis 模式下使用资料缓存
-  const useSharedProfileCache = redisHealthy && getCacheMode() === "redis";
-
-  let profile: CachedUserProfile | null = null;
-  if (useSharedProfileCache) {
-    profile = await userRepository.findCachedProfileById(payload.sub);
+  const record = await userRepository.findProfileWithSessionById(
+    payload.sub,
+    payload.jti,
+    { writeCache: false }
+  );
+  if (!record) {
+    return null;
   }
 
-  if (!profile) {
-    const record = await userRepository.findProfileWithSessionById(
-      payload.sub,
-      payload.jti,
-      { writeCache: useSharedProfileCache }
-    );
-    if (!record) {
-      return null;
-    }
-
-    const { session } = record;
-    if (
-      session &&
-      (session.revokedAt !== null || session.expiresAt <= new Date())
-    ) {
-      if (redisHealthy && session.revokedAt !== null) {
-        const remainingSeconds = Math.max(
-          1,
-          payload.exp - Math.floor(Date.now() / 1000)
-        );
-        void cacheClient
-          .set(getRevokedTokenKey(payload.jti), "1", remainingSeconds)
-          .catch(() => {});
-      }
-      return null;
-    }
-
-    profile = record.profile;
-  }
-
+  const { profile, session } = record;
   if (profile.status !== "active" || profile.sessionVersion !== payload.ver) {
+    return null;
+  }
+
+  if (
+    !session ||
+    session.revokedAt !== null ||
+    session.expiresAt <= new Date()
+  ) {
+    if (redisHealthy && session?.revokedAt !== null && session) {
+      const remainingSeconds = Math.max(
+        1,
+        payload.exp - Math.floor(Date.now() / 1000)
+      );
+      void cacheClient
+        .set(getRevokedTokenKey(payload.jti), "1", remainingSeconds)
+        .catch(() => {});
+    }
     return null;
   }
 

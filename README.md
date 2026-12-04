@@ -50,8 +50,10 @@ account-system/
 ├── e2e/                             # Playwright 跨端全自动真浏览器 E2E 套件（探针/门户/批量治理/导出/Webhook 验签）
 ├── playwright.config.ts             # Playwright 跨端配置（支持直连已启动服务、Standalone 或自动拉起双端）
 ├── scripts/init-project.mjs         # 下游衍生项目同机零冲突隔离配置与全套高熵密钥生成脚手架
-├── docker-compose.yml               # PG 19 + Redis 7 + Portal + Admin + 可选 webhook-worker (profile: worker)
-└── .github/workflows/ci.yml         # 双段自动化 CI：verify（Lint/Typecheck/Test/Build）-> e2e（PG19+Redis7 真浏览器）
+├── docker-compose.yml               # PG 19 + Redis 7 + Portal + Admin + webhook-worker (worker) + db-cleanup (cleanup)
+├── SECURITY.md                      # 安全漏洞披露规范、纵深防线基线与上线核对清单
+├── CHANGELOG.md                     # 版本演进与安全加固变更记录
+└── .github/workflows/ci.yml         # 双段自动化 CI：verify（Lint/Audit/Typecheck/Test/Build）-> e2e（PG19+Redis7）
 ```
 
 ### 百万级容量与企业级治理特性
@@ -62,7 +64,9 @@ account-system/
 | **深分页与游标** | 门户审计与后台 4 大列表端点统一支持复合全序 **Keyset 游标分页**（`cursor` / `nextCursor`，妥善处理 `lastLoginAt NULLS LAST`），突破 `offset <= 10,000` 性能天花板且 100% 向后兼容 `offset` |
 | **合规流式导出** | 后台安全审计与操作日志支持 **CSV / JSONL 流式导出**（`createBatchedExportStream` 按背压 500 行/批拉取、上限 50,000 行、`O(1)` 内存）；CSV 首块写入 **UTF-8 BOM** 并对全部单元格执行 **OWASP CSV 公式注入中和**（`=`, `+`, `-`, `@`, `\t`, `\r` 及前导空白绕过均前置单引号 `'`），附带每管理员每 5 分钟 10 次独立滑动窗口限流与强制审计留痕 |
 | **高频读写优化** | 双端 Edge Middleware 无状态短效 JWT 守卫（`0` 查库）+ Redis 7 Cache-Aside 短缓存 + 活跃会话 5 分钟写削峰（削减 99% 写流量）+ Argon2id 并发信号量保护 |
-| **无状态水平扩展** | `portal` 与 `admin` 各自产出独立的 Next.js `output: "standalone"` 容器镜像；支持 `DB_POOL_MAX` 与 `DB_PREPARE=false` 无缝接入 PgBouncer 事务级连接池 |
+| **无状态水平扩展** | `portal` 与 `admin` 各自产出独立的 Next.js `output: "standalone"` 容器镜像；支持 `DB_POOL_MAX`、`DB_STATEMENT_TIMEOUT_MS` 与 `DB_PREPARE=false` 无缝接入 PgBouncer 事务级连接池 |
+
+> **容量验证边界提示**：上述索引、Keyset 游标分页、O(1) 流式导出与写削峰均针对 50 万～100 万级注册用户规模完成架构与查询计划设计（可通过 `pnpm db:bench -- --rows=500000` 验证 PG 19 `pg_trgm` GIN 与复合索引执行计划及耗时）；目前仓库尚不包含 100 万行全链路并发压测报告，生产大流量上线前请结合自身业务规格进行端到端基准压测。
 
 ---
 
@@ -130,11 +134,15 @@ pnpm dev:admin      # 仅启动配套管理后台 http://localhost:3001
 ### 模式 C：Docker Compose 一键生产编排（双端 + PG 19 + Redis 7 + 可选 Worker）
 
 ```bash
-# 推荐先用 pnpm project:init 生成独立的 .env（自动含全套高熵随机密钥与多项目隔离名）
+# 必填步骤：先用 pnpm project:init 生成独立的高熵密钥与 .env（compose 对核心密码/JWT 密钥强制必填无弱默认值）
+pnpm project:init -- --out .env
 docker compose up -d --build
 
-# 如需同时启动独立的 Webhook 指数退避重试消费 Worker 容器：
+# 如需同时启动独立的非 root 精简 Webhook 重试消费 Worker 容器：
 docker compose --profile worker up -d --build
+
+# 定期执行只读非 root 数据清理一次性任务（按需启用 cleanup profile）：
+docker compose --profile cleanup run --rm db-cleanup
 
 # 首次部署执行版本化迁移（含 pg_trgm GIN 索引）并初始化初始超级管理员
 pnpm db:migrate
@@ -143,9 +151,10 @@ pnpm db:seed:admin
 
 - 门户入口：`http://localhost:3000`（`PORTAL_PORT`），容器 `HEALTHCHECK` 指向 `/api/ready`。
 - 后台入口：`http://localhost:3001`（`ADMIN_PORT`），容器 `HEALTHCHECK` 指向 `/api/ready`。
+- **生产部署安全默认值**：`POSTGRES_PASSWORD`、`REDIS_PASSWORD`、`JWT_SECRET`、`ADMIN_JWT_SECRET` 在 `docker-compose.yml` 中均设为必填变量；`db` 与 `redis` 默认仅绑定 `127.0.0.1`（可通过 `POSTGRES_BIND_HOST`/`REDIS_BIND_HOST` 覆盖）；Redis 启用密码保护与 `noeviction` 策略，防止安全黑名单与 OTP 键被 LRU 驱逐；`db:seed` / `db:seed:admin` 在 `NODE_ENV=production` 下强制校验非默认强密码；`DB_STATEMENT_TIMEOUT_MS` 默认 `15000`ms 防止慢查询拖垮连接池；容器运行期启动自动执行 `runProductionPreflight` fail-fast 阻断弱配置。
 - **无硬编码容器名**：`docker-compose.yml` 全部服务均不写死 `container_name`，按 `COMPOSE_PROJECT_NAME` 自动隔离容器、网络与数据卷（`pg_data` / `redis_data`）。
 - **PostgreSQL 19 卷规范**：严格挂载 `pg_data:/var/lib/postgresql`。
-- **容器最小权限隔离**：`portal` 独享 `JWT_SECRET` / SMTP / OAuth 凭据，`admin` 独享 `ADMIN_JWT_SECRET` / `ADMIN_INIT_*`，`webhook-worker` 仅注入数据库连接与 `WEBHOOK_ENCRYPTION_KEY`。
+- **容器最小权限与运行时硬化**：`portal` 独享 `JWT_SECRET` / SMTP / OAuth 凭据，`admin` 独享 `ADMIN_JWT_SECRET` / `ADMIN_INIT_*`，`webhook-worker` 与 `db-cleanup` 使用独立非 root 只读 `worker` 目标镜像（仅含共享核心生产依赖与 `esbuild` 单文件产物，零 `next`/dev 依赖）；全部容器启用 `no-new-privileges:true`，业务/Worker/清理容器均启用 `cap_drop: ["ALL"]` 与 `tmpfs: ["/tmp"]`。
 
 ---
 
@@ -157,7 +166,7 @@ pnpm db:seed:admin
 | :--- | :--- | :--- |
 | **数据表** | `users` / `user_sessions` / `security_audit_logs` / `user_identities` | `admin_users` / `admin_sessions` / `admin_audit_logs` / `webhook_endpoints` / `webhook_deliveries` |
 | **JWT 签名密钥** | `JWT_SECRET` | `ADMIN_JWT_SECRET`（生产预检强制禁止与 `JWT_SECRET` 相同） |
-| **JWT 载荷校验** | `sub` / `ver` / `jti` + `aud="portal"` | 强制校验 `aud="admin"` 与 `role` 声明（双端 Token 物理互拒） |
+| **JWT 载荷校验** | 严格强制校验 `aud="portal"` 与 `sub` / `ver` / `jti`（拒绝缺失或非 `portal` 受众令牌） | 强制校验 `aud="admin"` 与 `role` 声明（双端 Token 物理互拒） |
 | **会话 Cookie** | `SESSION_COOKIE_NAME`（默认 `portal_session`） | `ADMIN_SESSION_COOKIE_NAME`（默认 `admin_session`） |
 | **默认有效期** | `JWT_EXPIRES_IN`（默认 `24h`） | `ADMIN_JWT_EXPIRES_IN`（默认 `12h`） |
 | **语言偏好 Cookie** | `NEXT_PUBLIC_LOCALE_COOKIE_NAME`（默认 `portal_locale`） | `NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME`（默认 `admin_locale`） |
@@ -181,7 +190,7 @@ pnpm db:seed:admin
 ### 3.3 后台用户批量治理与跨端缓存实时联动
 
 - **批量状态更新（`POST /api/admin/users/batch-status`）与批量强踢（`POST /api/admin/users/batch-revoke-sessions`）**：支持单次 `1～100` 个去重用户 UUID，在单个 `db.transaction` 内原子批量更新状态、递增 `session_version` 并吊销全部活跃 `user_sessions`，返回精准的 `updatedCount`/`skippedCount`/`failures` 汇总。
-- **跨端零延迟生效**：事务提交后并发 `Promise.allSettled` 批量 `DEL {prefix}:profile:{userId}` 并写入 `{prefix}:revoked:{jti}` 黑名单、失效概览短缓存、非阻断派发 Webhook 事件（`user.disabled`/`user.enabled`/`user.sessions_revoked`）并落盘双侧审计；被禁用的门户端刷新即触发 `401` 并清除失效 Cookie 平滑跳回 `/login`（无重定向死循环）。
+- **跨端实时吊销与 Redis 抗故障**：事务提交后并发 `Promise.allSettled` 批量 `DEL {prefix}:profile:{userId}` 并写入 `{prefix}:revoked:{jti}` 黑名单、失效概览短缓存、非阻断派发 Webhook 事件（`user.disabled`/`user.enabled`/`user.sessions_revoked`）并落盘双侧审计；双端鉴权统一通过单次主键 `LEFT JOIN` 核查会话表存在性、`revoked_at` 与 `expires_at`（Redis 异常时自动降级直连 DB 校验），确保被禁用或强踢的门户端刷新即触发 `401` 并清除失效 Cookie 平滑跳回 `/login`（无重定向死循环）。
 - **防自锁安全不变量**：继续强制执行禁止自我降权/停用（`400 CANNOT_MODIFY_SELF_PRIVILEGE`）、事务行锁 `FOR UPDATE` 保护最后一位活跃 `super_admin`（`400 LAST_SUPER_ADMIN_PROTECTED`）以及禁止远程踢出本人当前会话（`400 CANNOT_REVOKE_CURRENT_SESSION`）。
 
 ---
@@ -190,7 +199,7 @@ pnpm db:seed:admin
 
 ### 4.1 通用 OAuth 2.0 / OIDC 按需第三方登录（`apps/portal`）
 
-基于轻量零冗余库 `arctic` 实现标准授权码流（**PKCE S256 + 短期 HttpOnly HMAC 防篡改 `oauth_state` Cookie**），严格遵循「**环境变量按需开关**」设计 —— 未配置任何提供商时，`GET /api/auth/oauth/providers` 返回 `[]`，登录/注册页保持纯粹极简，零 UI 噪声、零启动报错：
+基于轻量零冗余库 `arctic` 与 `jose` 实现标准授权码流（**PKCE S256 + 短期 HttpOnly HMAC 防篡改 `oauth_state` Cookie + OIDC JWKS JWS 验签与 `iss`/`aud`/`exp`/`nonce` 校验**），严格遵循「**环境变量按需开关**」设计 —— 未配置任何提供商时，`GET /api/auth/oauth/providers` 返回 `[]`，登录/注册页保持纯粹极简，零 UI 噪声、零启动报错；生产态强制外部发现与回调相关 OAuth/OIDC 端点使用 `https://`：
 
 | 提供商 | 必需环境变量 | 回调地址（Callback URL） |
 | :--- | :--- | :--- |
@@ -206,22 +215,28 @@ pnpm db:seed:admin
 账户全生命周期关键事件（11 类内置事件：`user.registered`、`user.created`、`user.profile_updated`、`user.disabled`、`user.enabled`、`user.password_changed`、`user.password_reset`、`user.sessions_revoked`、`user.identity_linked`、`user.identity_unlinked`、`webhook.ping`，支持 `"*"` 全量通配订阅）均以非阻断方式落盘 `webhook_deliveries` 并即时推送：
 
 - **AES-256-GCM 静态加密与一次性揭示**：创建端点或轮换密钥生成 `whsec_...` 高熵密钥，经 `WEBHOOK_ENCRYPTION_KEY`（留空则由 JWT 密钥域隔离派生）以随机 12B IV + 16B AuthTag 加密落库，仅在创建/轮换响应的一次性弹窗中展示明文，后续仅暴露前 14 位前缀。
-- **HMAC-SHA256 签名与防重放验签**：每次投递携带 `X-Webhook-Id`、`X-Webhook-Event`、`X-Webhook-Timestamp` 与 `X-Webhook-Signature: t=<unix>,v1=<hex>`；下游业务可直接引入共享 SDK 中的 `verifyWebhookSignature`（常量时间 `timingSafeEqual` + 默认 300 秒防重放时间窗）验签：
+- **HMAC-SHA256 签名与防重放验签**：每次投递携带 `X-Webhook-Id`、`X-Webhook-Event`、`X-Webhook-Timestamp` 与 `X-Webhook-Signature: t=<unix>,v1=<hex>`；下游业务可直接引入共享 SDK 中的 `verifyWebhookSignature`（无状态常量时间 `timingSafeEqual` + 默认 300 秒时间窗）或组合 `verifyWebhookDelivery` + `createCacheWebhookReplayStore()` 完成基于 `X-Webhook-Id` 的防重放幂等去重：
 
 ```ts
-import { verifyWebhookSignature } from "@account-system/shared/webhooks";
+import {
+  createCacheWebhookReplayStore,
+  verifyWebhookDelivery,
+} from "@account-system/shared/webhooks";
 
-const result = verifyWebhookSignature({
+const replayStore = createCacheWebhookReplayStore();
+const result = await verifyWebhookDelivery({
   rawBody,
   signatureHeader: request.headers.get("x-webhook-signature") ?? "",
+  webhookId: request.headers.get("x-webhook-id"),
   secret: process.env.ACCOUNT_WEBHOOK_SECRET!,
+  replayStore,
 });
 if (!result.valid) {
   return new Response(result.reason, { status: 401 });
 }
 ```
 
-- **纵深 SSRF 防护**：默认强制 `https://`、禁止 URL 内嵌凭据、禁止自动跟随重定向（`redirect: "error"`），通过 `dns.lookup(..., { all: true })` 阻断本机回环、RFC 1918 私网、链路本地、云厂商元数据（`169.254.169.254`）与 `::ffff:` IPv4 映射 IPv6 地址（触发返回 `400 WEBHOOK_URL_FORBIDDEN`）。仅本机调试或 E2E 验收时可设置 `WEBHOOK_ALLOW_PRIVATE_URLS="true"`（生产态预检自动输出安全告警）。
+- **纵深 SSRF 防护与 DNS Pinning**：默认强制 `https://`、禁止 URL 内嵌凭据、禁止自动跟随重定向（`redirect: "error"`），通过 `dns.lookup(..., { all: true })` 阻断本机回环、RFC 1918 私网、链路本地、云厂商元数据（`169.254.169.254`）与 `::ffff:` IPv4 映射 IPv6 地址（触发返回 `400 WEBHOOK_URL_FORBIDDEN`）；实际投递阶段将连接直接绑定至已校验的解析 IP 并保留 TLS SNI（DNS Pinning），彻底消除校验与连接之间的 DNS Rebinding 窗口。仅本机调试或 E2E 验收时可设置 `WEBHOOK_ALLOW_PRIVATE_URLS="true"`（生产态预检自动输出安全告警）。
 - **指数退避重试与死信队列**：首次推送失败按 `base=5s` 指数退避 + Full Jitter 进入 `retrying`，耗尽最大重试次数转入 `dead_letter`（支持后台 `/webhooks` 投递历史面板一键「立即重投」）。常驻或定时消费重试队列：
 
 ```bash
@@ -238,7 +253,7 @@ pnpm webhook:worker -- --once    # 单轮扫描消费后优雅退出（适配 Ku
 | 端点 | 鉴权策略 | 职责与行为 |
 | :--- | :--- | :--- |
 | `GET /api/live` | 公开 | **K8s Liveness 探针**：零 DB/Redis 外部 I/O，恒定返回 `200 { status: "alive", app, uptimeSeconds, timestamp }`，避免下游瞬时抖动触发误重启风暴 |
-| `GET /api/ready` | 公开 | **K8s Readiness / Docker 探针**：实时并行探测 PostgreSQL 与 Redis 连通性，正常返回 `200 { status: "ready", db: "up", redis: "up", latencyMs }`，任一异常返回 `503` 摘除流量 |
+| `GET /api/ready` | 公开 | **K8s Readiness / Docker 探针**：实时并行探测 PostgreSQL 核心表就绪状态（`to_regclass`）与 Redis 连通性，正常返回 `200 { status: "ready", db: "up", redis: "up", latencyMs }`，未建表或依赖异常均返回 `503` 摘除流量 |
 | `GET /api/health` | 公开 | 兼容保留的综合健康探针端点（与 `/api/ready` 同源探测） |
 | `GET /api/metrics` | **`Authorization: Bearer <METRICS_BEARER_TOKEN>`** | **Prometheus 指标暴露**：未配置 `METRICS_BEARER_TOKEN` 时默认返回 **`404 METRICS_DISABLED`** 杜绝公网裸奔；配置后使用 SHA-256 + `timingSafeEqual` 常量时间校验（失败返回 `401`），暴露 `http_requests_total`、`http_request_duration_seconds`（UUID/数字路径段自动归一化为 `/:id` 防高基数爆炸）、`auth_events_total`、`rate_limit_blocks_total`、`webhook_deliveries_total`、`webhook_delivery_duration_seconds` 与 Node 运行时默认指标 |
 
@@ -269,7 +284,7 @@ E2E_USE_STANDALONE=1 pnpm test:e2e
 
 ### 6.1 `pnpm project:init` 一键衍生零冲突配置
 
-通过脚手架按项目前缀一次性生成完整的隔离环境配置（自动产出 2 份独立 48 字节高熵 JWT 密钥、32 字节 `WEBHOOK_ENCRYPTION_KEY`、32 字节 `METRICS_BEARER_TOKEN`、独立随机数据库密码与随机强初始超管密码，并自动衍生 `COMPOSE_PROJECT_NAME`、默认库名及双端语言/会话 Cookie 名）：
+通过脚手架按项目前缀一次性生成完整的隔离环境配置（自动产出 2 份独立 48 字节高熵 JWT 密钥、32 字节 `WEBHOOK_ENCRYPTION_KEY`、32 字节 `METRICS_BEARER_TOKEN`、独立随机数据库与 Redis 密码及自动拼装的带鉴权 `REDIS_URL`、随机强初始超管密码，并自动衍生 `COMPOSE_PROJECT_NAME`、默认库名及双端语言/会话 Cookie 名）：
 
 ```bash
 # 预览衍生配置
@@ -298,7 +313,7 @@ pnpm project:init -- \
 
 - **多实例并行隔离**：为每套衍生项目提供独立 `.env`（不同 `COMPOSE_PROJECT_NAME`、`PORTAL_PORT`/`ADMIN_PORT`/`POSTGRES_PORT`/`REDIS_PORT`、`CACHE_KEY_PREFIX` 与 Cookie 名），即可通过 `docker compose --env-file .env.project-a up -d --build` 同机无冲突并行部署。
 - **邮箱注册策略与多云 SMTP**：服务端通过 `EXTRA_ALLOWED_EMAIL_DOMAINS="company.com,corp.cn"` 扩展企业域名或设为 `"*"` 一键放行全部合规企业域名（运行时生效，无需重打镜像）；`SMTP_FROM` 兼容 AWS SES / Resend / SendGrid（留空回退 `SMTP_USER`）。
-- **双端稳定服务端 SDK**：下游业务路由统一从 `apps/portal/src/server/sdk.ts` 与 `apps/admin/src/server/sdk.ts` 引入认证边界、审计日志、缓存键与 v3 新增导出的 `dispatchAccountEvent`、`verifyWebhookSignature`、`encodeKeysetCursor`、`decodeKeysetCursor`、`createBatchedExportStream`、`escapeCsvCell`、`recordAuthEventMetric`。
+- **双端稳定服务端 SDK**：下游业务路由统一从 `apps/portal/src/server/sdk.ts` 与 `apps/admin/src/server/sdk.ts` 引入认证边界、审计日志、缓存键与新增导出的 `dispatchAccountEvent`、`verifyWebhookSignature`、`verifyWebhookDelivery`、`createCacheWebhookReplayStore`、`encodeKeysetCursor`、`decodeKeysetCursor`、`createBatchedExportStream`、`escapeCsvCell`、`recordAuthEventMetric`。
 - **声明式导航与自定义审计扩展**：通过 `apps/admin/src/lib/config/navigation.ts` 追加带 `permission?: AdminPermission` 的菜单与面包屑；`recordAdminAuditLog` 原生放行符合 `/^[a-z0-9_.:-]{1,64}$/` 的自定义业务 `action`/`targetType`。
 
 ---
@@ -361,8 +376,9 @@ pnpm project:init -- \
 
 ### 安全与韧性基线
 
-- **共享 HTTP 安全头配置工厂与 CSP**：双端 `next.config.ts` 统一通过 `@account-system/shared/next-config` 下发严格 CSP、`COOP`、`CORP`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`Permissions-Policy` 及生产条件 HSTS（默认将 `prom-client` 纳入 `serverExternalPackages`）。
-- **纵深防线**：完整 `scheme+host+port` `Origin` + `Sec-Fetch-Site` CSRF 守卫；Redis Lua 双窗口加权滑动窗口限流；内存降级模式双桶 `lru-cache` 安全隔离；OTP 原子防重放消费；16KB UTF-8 流式载荷上限；OAuth PKCE S256 + 防篡改 State + 邮箱验证合并防劫持；Webhook AES-256-GCM + HMAC-SHA256 + DNS 全解析 SSRF 阻断；OWASP CSV 公式注入中和。
+- **共享 HTTP 安全头配置工厂与 CSP**：双端 `next.config.ts` 统一通过 `@account-system/shared/next-config` 下发严格 CSP、`COOP`、`CORP`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`Permissions-Policy`，并在生产环境（`NODE_ENV=production`）**默认启用 HSTS**（如需退避关闭可显式设置 `ENABLE_HSTS="false"`；默认将 `prom-client` 纳入 `serverExternalPackages`）。
+- **纵深防线**：完整 `scheme+host+port` `Origin` + `Sec-Fetch-Site` + 缺省 `Origin` 下的 `Referer` 来源兜底 CSRF 守卫；Redis Lua 双窗口加权滑动窗口限流（Redis 异常时认证限流自动降级至进程内滑动窗口，反代部署须设置 `TRUST_PROXY="true"` 以提取真实客户端 IP，生产若使用 HTTPS 但未启用 `TRUST_PROXY` 将收到 `HTTPS_WITHOUT_TRUST_PROXY` 预检告警）；双桶 `lru-cache` 安全隔离；OTP 原子防重放消费；16KB UTF-8 流式载荷上限；OAuth PKCE S256 + 防篡改 State + OIDC JWKS 验签 + 邮箱验证合并防劫持；Webhook AES-256-GCM + HMAC-SHA256 + `verifyWebhookDelivery` 防重放封装 + DNS Pinning SSRF 阻断（单事件并发限流 10）；OWASP CSV 公式注入中和。
+- **Monorepo 模块边界与漏洞披露规范**：双端与共享包 ESLint 配置通过 `no-restricted-imports` 强制禁止跨应用直接导入及共享包反向依赖应用代码；安全披露、SLO 与上线核对清单详见 [SECURITY.md](./SECURITY.md)，版本变动详见 [CHANGELOG.md](./CHANGELOG.md)。
 - **水合安全与优雅停机**：`useClientTimeZone()` / `<LocalizedDateTime />` 消除 SSR 时区水合失配；`BroadcastChannel` 跨标签页同步登出；`instrumentation.ts` 监听 `SIGTERM`/`SIGINT` 优雅排空连接池。
 
 ### 常用命令清单
@@ -378,13 +394,13 @@ pnpm build:admin                     # 仅构建管理后台产物
 
 # 2. 全工作区质量门禁与真浏览器 E2E 验收（与 GitHub Actions CI 对齐）
 pnpm lint                            # 全工作区 ESLint 检查（shared + portal + admin）
-pnpm typecheck                       # 全工作区 TypeScript 严格类型检查（shared + portal + admin）
+pnpm typecheck                       # 全工作区 TypeScript 严格类型检查（shared + portal + admin + e2e）
 pnpm test                            # 三包全量 Vitest 自动化单元测试
 pnpm test:e2e                        # Playwright 跨端真浏览器 E2E 全自动套件
 
 # 3. 生产发布预检、多项目脚手架与 Webhook Worker
 pnpm env:check                       # 生产预检（含双端密钥隔离、WEBHOOK_ENCRYPTION_KEY 强度与 SSRF 告警）
-pnpm project:init -- --help          # 一键生成多项目零冲突隔离配置与全套高熵随机密钥
+pnpm project:init -- --help          # 一键生成多项目零冲突隔离配置（含按 --prefix 隔离 Cookie 名）与高熵随机密钥
 pnpm webhook:worker                  # 启动 Webhook 指数退避重试队列常驻消费 Worker（支持 -- --once）
 
 # 4. 数据库版本化迁移、种子初始化与运维治理
@@ -400,6 +416,7 @@ pnpm db:bench -- --rows=10000        # PG 19 全量 B-Tree + pg_trgm GIN 索引�
 ### CI 流水线与 PgBouncer 接入
 
 - **GitHub Actions 双段 CI**（`.github/workflows/ci.yml`）：
-  1. `verify` job：Node 22 + `pnpm@11.3.0` 执行全工作区 `pnpm install --frozen-lockfile` → `pnpm lint` → `pnpm typecheck` → `pnpm test` → `pnpm build`；
-  2. `e2e` job（依赖 `verify`）：拉起 `postgres:19-alpine` 与 `redis:7-alpine` 服务容器，安装 Playwright Chromium，执行 `pnpm db:migrate` + `pnpm db:seed`、打包双端 Standalone 产物并实跑全量 `pnpm test:e2e`，失败自动上传 `playwright-report/` 与 `test-results/` 排错轨迹。
-- **PgBouncer 事务级连接池**：接入 PgBouncer（`pool_mode = transaction`）时，仅需设置 `DB_PREPARE="false"` 并指向 PgBouncer 地址，零代码改动。
+  1. `verify` job：Node 22 + `pnpm@11.3.0` 执行全工作区 `pnpm install --frozen-lockfile` → `pnpm lint` → `pnpm audit --prod --audit-level=high` → `pnpm typecheck` → `pnpm test` → `pnpm build`；
+  2. `e2e` job（依赖 `verify`）：拉起 `postgres:19-alpine` 与 `redis:7-alpine` 服务容器，安装 Playwright Chromium，执行生产环境变量预检（`NODE_ENV=production pnpm env:check`）→ `pnpm db:migrate` + `pnpm db:seed` → 打包双端 Standalone 产物并实跑全量 `pnpm test:e2e`，失败自动上传 `playwright-report/` 与 `test-results/` 排错轨迹。
+- **质量门禁边界说明**：Playwright E2E 默认仅配置 Chromium 浏览器；单测覆盖率统计与强制阈值尚未接入自动化门禁，OpenAPI 契约一致性由双端单测路由断言守护。
+- **PgBouncer 事务级连接池**：接入 PgBouncer（`pool_mode = transaction`）时，请设置 `DB_PREPARE="false"`，若 PgBouncer 拦截连接启动参数可将 `DB_STATEMENT_TIMEOUT_MS` 设为 `"0"`，其余零代码改动。

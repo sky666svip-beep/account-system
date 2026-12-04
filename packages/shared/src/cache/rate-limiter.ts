@@ -258,7 +258,48 @@ export async function incrementFixedWindowCounter(
   return { count, ttlSeconds };
 }
 
-/** 泛化双维度（IP + 邮箱哈希）滑动窗口限流校验，存储异常时降级放行避免全站阻断 */
+/** 在 Redis 存储异常时统一降级至进程内滑动窗口限流，避免防爆破防护彻底失效 */
+function consumeMemoryDualDimensionRateLimit(params: {
+  primaryKey: string;
+  primaryLimit: RateLimitWindowPolicy;
+  primaryBlockedBy: "ip";
+  secondaryKey: string;
+  secondaryLimit: RateLimitWindowPolicy;
+  secondaryBlockedBy: "email" | "subject";
+  namespace: string;
+}): RateLimitResult {
+  const primaryState = consumeMemorySlidingWindow(
+    params.primaryKey,
+    params.primaryLimit.maxAttempts,
+    params.primaryLimit.windowSeconds
+  );
+  if (!primaryState.allowed) {
+    recordRateLimitBlockMetric(params.namespace, params.primaryBlockedBy);
+    return {
+      allowed: false,
+      retryAfterSeconds: primaryState.retryAfterSeconds,
+      blockedBy: params.primaryBlockedBy,
+    };
+  }
+
+  const secondaryState = consumeMemorySlidingWindow(
+    params.secondaryKey,
+    params.secondaryLimit.maxAttempts,
+    params.secondaryLimit.windowSeconds
+  );
+  if (!secondaryState.allowed) {
+    recordRateLimitBlockMetric(params.namespace, params.secondaryBlockedBy);
+    return {
+      allowed: false,
+      retryAfterSeconds: secondaryState.retryAfterSeconds,
+      blockedBy: params.secondaryBlockedBy,
+    };
+  }
+
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+/** 泛化双维度（IP + 邮箱哈希）滑动窗口限流校验，存储异常时自动降级至进程内内存滑动窗口 */
 export async function checkDualDimensionRateLimit(
   options: DualDimensionRateLimitOptions
 ): Promise<RateLimitResult> {
@@ -306,8 +347,18 @@ export async function checkDualDimensionRateLimit(
 
     return { allowed: true, retryAfterSeconds: 0 };
   } catch (error) {
-    logger.warn("cache/rate-limiter", "限流存储异常，已降级放行", { error });
-    return { allowed: true, retryAfterSeconds: 0 };
+    logger.warn("cache/rate-limiter", "限流存储异常，已降级至进程内滑动窗口限流", {
+      error,
+    });
+    return consumeMemoryDualDimensionRateLimit({
+      primaryKey: ipKey,
+      primaryLimit: options.ipLimit,
+      primaryBlockedBy: "ip",
+      secondaryKey: emailKey,
+      secondaryLimit: options.emailLimit,
+      secondaryBlockedBy: "email",
+      namespace: ns || "login",
+    });
   }
 }
 
@@ -412,9 +463,17 @@ export async function checkChangePasswordRateLimit(params: {
 
     return { allowed: true, retryAfterSeconds: 0 };
   } catch (error) {
-    logger.warn("cache/rate-limiter", "改密限流存储异常，已降级放行", {
+    logger.warn("cache/rate-limiter", "改密限流存储异常，已降级至进程内滑动窗口限流", {
       error,
     });
-    return { allowed: true, retryAfterSeconds: 0 };
+    return consumeMemoryDualDimensionRateLimit({
+      primaryKey: ipKey,
+      primaryLimit: IP_CHANGE_PASSWORD_RATE_LIMIT,
+      primaryBlockedBy: "ip",
+      secondaryKey: subjectKey,
+      secondaryLimit: SUBJECT_CHANGE_PASSWORD_RATE_LIMIT,
+      secondaryBlockedBy: "subject",
+      namespace: ns,
+    });
   }
 }

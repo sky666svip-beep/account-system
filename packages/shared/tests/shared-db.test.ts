@@ -25,7 +25,7 @@ import {
   webhookDeliveries,
   webhookEndpoints,
 } from "../src/db/schema";
-import { seedInitialAdmin } from "../src/db/seed";
+import { seedDemoUser, seedInitialAdmin } from "../src/db/seed";
 
 process.env.DATABASE_URL = "pglite://memory";
 process.env.REDIS_URL = "memory";
@@ -399,5 +399,64 @@ describe("@account-system/shared 数据库迁移、存量基线容错与两阶�
     expect(remainingAdminSessions.map((r) => r.id)).toEqual([
       activeAdminSessionId,
     ]);
+  });
+
+  it("seedInitialAdmin 与 seedDemoUser 在生产环境下应强制拦截缺失、默认或弱口令", async () => {
+    await ensureDatabaseReady();
+
+    const envBackup = new Map<string, string | undefined>([
+      ["NODE_ENV", process.env.NODE_ENV],
+      ["ADMIN_INIT_EMAIL", process.env.ADMIN_INIT_EMAIL],
+      ["ADMIN_INIT_PASSWORD", process.env.ADMIN_INIT_PASSWORD],
+      ["DEMO_USER_EMAIL", process.env.DEMO_USER_EMAIL],
+      ["DEMO_USER_PASSWORD", process.env.DEMO_USER_PASSWORD],
+    ]);
+
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV =
+        "production";
+      delete process.env.ADMIN_INIT_PASSWORD;
+      delete process.env.DEMO_USER_PASSWORD;
+
+      await expect(seedInitialAdmin()).rejects.toThrow();
+      await expect(
+        seedInitialAdmin({ password: "AdminPass123!" })
+      ).rejects.toThrow();
+      await expect(
+        seedInitialAdmin({ password: "weakpass" })
+      ).rejects.toThrow();
+
+      const seededProdAdmin = await seedInitialAdmin({
+        email: "prod-seed-check@portal.io",
+        password: "ProdAdminStrong2026!",
+        displayName: "生产种子超管",
+      });
+      expect(seededProdAdmin.email).toBe("prod-seed-check@portal.io");
+
+      await expect(seedDemoUser()).rejects.toThrow();
+      process.env.DEMO_USER_PASSWORD = "DemoPass123!";
+      await expect(seedDemoUser()).rejects.toThrow();
+
+      process.env.DEMO_USER_EMAIL = "prod-demo-check@portal.io";
+      process.env.DEMO_USER_PASSWORD = "ProdDemoStrong2026!";
+      const seededProdDemo = await seedDemoUser();
+      expect(seededProdDemo.email).toBe("prod-demo-check@portal.io");
+    } finally {
+      for (const [key, value] of envBackup.entries()) {
+        if (value === undefined) {
+          delete (process.env as Record<string, string | undefined>)[key];
+        } else {
+          (process.env as Record<string, string | undefined>)[key] = value;
+        }
+      }
+    }
+  });
+
+  it("checkDbHealth 应在核心业务表缺失时返回 false，避免 /api/ready 误报就绪", async () => {
+    await ensureDatabaseReady();
+    await expect(checkDbHealth()).resolves.toBe(true);
+
+    await db.execute(sql.raw(`DROP TABLE "user_sessions" CASCADE;`));
+    await expect(checkDbHealth()).resolves.toBe(false);
   });
 });

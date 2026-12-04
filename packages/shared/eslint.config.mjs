@@ -19,6 +19,25 @@ const eslintConfig = [
     rules: {
       // 共享库本身不含 Next.js pages/ 目录，关闭页面路由检查避免无意义告警
       "@next/next/no-html-link-for-pages": "off",
+      // 禁止共享层反向依赖门户或管理后台应用
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: [
+                "@account-system/portal",
+                "@account-system/portal/*",
+                "@account-system/admin",
+                "@account-system/admin/*",
+                "**/apps/**",
+              ],
+              message:
+                "禁止 @account-system/shared 反向依赖 apps/* 上层应用代码",
+            },
+          ],
+        },
+      ],
     },
   },
   {

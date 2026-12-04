@@ -34,6 +34,9 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Audit production dependencies for high/critical vulnerabilities
+        run: pnpm audit --prod --audit-level=high
+
       # 全工作区 ESLint 检查（覆盖 packages/shared、apps/portal 与 apps/admin）
       - name: Run ESLint across workspace
         run: pnpm lint
@@ -138,6 +141,11 @@ jobs:
 
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run production environment preflight check
+        env:
+          NODE_ENV: production
+        run: pnpm env:check
 
       - name: Run database migrations and seed accounts
         run: |

@@ -6,7 +6,10 @@ import { recordHttpRequestMetric } from "../observability/metrics";
 import type { ApiError, ApiSuccess } from "../types";
 import { formatZodFieldErrors } from "../utils";
 import { uuidParamSchema } from "../validations/admin";
+import { ApiBoundaryError, DomainServiceError } from "./errors";
 import { logger } from "./logger";
+
+export { ApiBoundaryError, DomainServiceError };
 
 export const REQUEST_ID_HEADER = "X-Request-Id";
 /** 单次 JSON 请求体最大允许字节数（16KB），防范大载荷内存 DoS */
@@ -19,33 +22,6 @@ const STRICT_CONTENT_LENGTH_PATTERN = /^\d+$/;
 const INVALID_HOST_CHAR_PATTERN = /[\s/@\\]/;
 const MUTATING_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
 const payloadSizeEncoder = new TextEncoder();
-
-/** 统一业务领域异常基类（门户与管理后台各领域异常均继承此类，由 handleApiError 自动映射） */
-export class DomainServiceError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: string,
-    message: string,
-    public readonly fieldErrors?: Record<string, string>,
-    public readonly retryAfterSeconds?: number
-  ) {
-    super(message);
-    this.name = "DomainServiceError";
-  }
-}
-
-/** API 边界校验异常（JSON 语法错误、请求体超限、Zod 参数校验失败等） */
-export class ApiBoundaryError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: string,
-    message: string,
-    public readonly fieldErrors?: Record<string, string>
-  ) {
-    super(message);
-    this.name = "ApiBoundaryError";
-  }
-}
 
 /** 优先透传上游合法 X-Request-Id，否则生成标准 UUID 贯穿链路 */
 export function resolveRequestId(request: Request): string {
@@ -169,10 +145,26 @@ function resolveExpectedRequestOrigin(
   }
 }
 
+function isOriginAllowedForRequest(
+  request: Request,
+  normalizedOrigin: string
+): boolean {
+  const serverEnv = getServerEnv();
+  if (serverEnv.ALLOWED_ORIGINS.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  const expectedOrigin = resolveExpectedRequestOrigin(
+    request,
+    serverEnv.TRUST_PROXY
+  );
+  return Boolean(expectedOrigin && normalizedOrigin === expectedOrigin);
+}
+
 /**
  * API 写接口 CSRF Origin 全方案校验：
  * - 仅针对 POST / PATCH / PUT / DELETE 生效；
- * - 无 Origin 头时核查 Sec-Fetch-Site：cross-site 拒绝，服务端直调/curl/同源放行；
+ * - 无 Origin 头时核查 Sec-Fetch-Site（cross-site 拒绝）及 Referer 来源兜底（若存在则须命中白名单或预期同源）；
  * - 携带 Origin 时必须命中 ALLOWED_ORIGINS 白名单，或与规范化预期 Origin（完整 scheme + host + port，自动归一化 :80/:443）精确一致
  */
 export function verifyCsrfOrigin(
@@ -192,6 +184,29 @@ export function verifyCsrfOrigin(
     if (secFetchSite === "cross-site") {
       return { ok: false, origin: "sec-fetch-site:cross-site" };
     }
+
+    const refererHeader = request.headers.get("referer")?.trim();
+    if (refererHeader) {
+      let parsedReferer: URL;
+      try {
+        parsedReferer = new URL(refererHeader);
+        if (
+          parsedReferer.protocol !== "http:" &&
+          parsedReferer.protocol !== "https:"
+        ) {
+          return { ok: false, origin: `referer:${refererHeader}` };
+        }
+      } catch {
+        return { ok: false, origin: `referer:${refererHeader}` };
+      }
+
+      const normalizedRefererOrigin = parsedReferer.origin.toLowerCase();
+      if (isOriginAllowedForRequest(request, normalizedRefererOrigin)) {
+        return { ok: true };
+      }
+      return { ok: false, origin: `referer:${normalizedRefererOrigin}` };
+    }
+
     return { ok: true };
   }
 
@@ -209,16 +224,7 @@ export function verifyCsrfOrigin(
   }
 
   const normalizedOrigin = parsedOrigin.origin.toLowerCase();
-  const serverEnv = getServerEnv();
-  if (serverEnv.ALLOWED_ORIGINS.includes(normalizedOrigin)) {
-    return { ok: true };
-  }
-
-  const expectedOrigin = resolveExpectedRequestOrigin(
-    request,
-    serverEnv.TRUST_PROXY
-  );
-  if (expectedOrigin && normalizedOrigin === expectedOrigin) {
+  if (isOriginAllowedForRequest(request, normalizedOrigin)) {
     return { ok: true };
   }
 

@@ -21,6 +21,26 @@ const eslintConfig = [
     ],
   },
   ...compat.extends("next/core-web-vitals", "next/typescript"),
+  {
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: [
+                "@account-system/admin",
+                "@account-system/admin/*",
+                "**/apps/admin/**",
+              ],
+              message:
+                "禁止门户直接引用管理后台代码，请将共享能力下沉至 @account-system/shared",
+            },
+          ],
+        },
+      ],
+    },
+  },
 ];
 
 export default eslintConfig;

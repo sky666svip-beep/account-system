@@ -261,6 +261,53 @@ export function runProductionPreflight(
     });
   }
 
+  // 8. Prometheus 指标 Bearer 鉴权令牌强度检查（避免弱令牌被暴力破解）
+  const metricsBearerToken = env.METRICS_BEARER_TOKEN?.trim() ?? "";
+  if (metricsBearerToken && isWeakOrPlaceholderSecret(metricsBearerToken)) {
+    pushSeverityIssue(isProduction, errors, warnings, {
+      code: "METRICS_BEARER_TOKEN_WEAK",
+      field: "METRICS_BEARER_TOKEN",
+      message:
+        "METRICS_BEARER_TOKEN 长度不足 32 字节或命中占位弱密钥，请使用高熵随机令牌",
+    });
+  }
+
+  // 9. HTTPS 反向代理 TRUST_PROXY 启发式检查（防范代理后全员共享 127.0.0.1 限流桶与 CSRF 失配）
+  const appBaseUrl = env.APP_BASE_URL?.trim().toLowerCase() ?? "";
+  const isTrustProxy = parsedEnv.success
+    ? parsedEnv.data.TRUST_PROXY
+    : ["true", "1", "yes"].includes(
+        env.TRUST_PROXY?.trim().toLowerCase() ?? ""
+      );
+  if (isProduction && appBaseUrl.startsWith("https://") && !isTrustProxy) {
+    warnings.push({
+      code: "HTTPS_WITHOUT_TRUST_PROXY",
+      field: "TRUST_PROXY",
+      message:
+        "生产环境 APP_BASE_URL 为 https:// 但未开启 TRUST_PROXY=true；若应用部署于反向代理后，务必开启以免客户端 IP 退化为 127.0.0.1 或触发 CSRF 失配",
+    });
+  }
+
+  // 10. 初始超管默认/弱口令残留告警
+  const adminInitPass = env.ADMIN_INIT_PASSWORD?.trim() ?? "";
+  const adminInitLower = adminInitPass.toLowerCase();
+  if (
+    isProduction &&
+    adminInitPass &&
+    (adminInitPass === "AdminPass123!" ||
+      adminInitPass.length < 8 ||
+      adminInitLower.includes("replace-with") ||
+      adminInitLower.includes("change_me") ||
+      adminInitLower.includes("change-me"))
+  ) {
+    warnings.push({
+      code: "ADMIN_INIT_PASSWORD_DEFAULT",
+      field: "ADMIN_INIT_PASSWORD",
+      message:
+        "检测到生产环境 ADMIN_INIT_PASSWORD 为默认或弱口令，请立即替换并在初始化后移除",
+    });
+  }
+
   return {
     ok: errors.length === 0,
     isProduction,

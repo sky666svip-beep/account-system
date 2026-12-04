@@ -16,14 +16,14 @@ const HELP_TEXT = `用法：pnpm project:init -- [选项]
   --code <标识码>               门户等宽标识码（默认：ACCOUNT PORTAL）
   --tagline <中文副标题>        门户中文副标题（可选）
   --tagline-en <英文副标题>     门户英文副标题（可选）
-  --cookie <名称>               门户会话 Cookie 名（默认：portal_session）
+  --cookie <名称>               门户会话 Cookie 名（传入 --prefix 时自动衍生 \${prefix}_session）
   --locale-cookie <名称>        门户语言偏好 Cookie 名（传入 --prefix 时自动衍生 \${prefix}_locale）
 
 管理后台选项（可选，未传时基于门户参数与 --prefix 自动安全衍生）：
   --admin-name <中文名>         后台中文品牌名（默认：账户管理后台，或基于 --name 衍生）
   --admin-name-en <英文名>      后台英文品牌名（默认：Account Admin，或基于 --name-en 衍生）
   --admin-code <标识码>         后台等宽标识码（默认：ADMIN CONSOLE，或基于 --code 衍生）
-  --admin-cookie <名称>         后台会话 Cookie 名（默认：admin_session，或基于 --cookie 衍生）
+  --admin-cookie <名称>         后台会话 Cookie 名（传入 --prefix 时自动衍生 \${prefix}_admin_session）
   --admin-locale-cookie <名称>  后台语言偏好 Cookie 名（传入 --prefix 时自动衍生 \${prefix}_admin_locale）
   --admin-email <邮箱>          初始超级管理员邮箱（默认：admin@example.com）
 
@@ -33,7 +33,7 @@ const HELP_TEXT = `用法：pnpm project:init -- [选项]
   --portal-port <端口>          门户宿主机映射端口（默认：3000）
   --admin-port <端口>           后台宿主机映射端口（默认：3001）
   --db-url <连接串>             PostgreSQL 连接地址（可选；未传时按随机密码与 --db-name 自动拼装）
-  --redis-url <连接串>          Redis 连接地址（默认：redis://127.0.0.1:6379）
+  --redis-url <连接串>          Redis 连接地址（可选；未传时按随机密码自动拼装带鉴权地址）
   --out <路径>                  输出文件路径（默认：.env.local）
   --dry-run                     仅打印生成内容，不写入磁盘
   --force                       允许覆盖已存在的输出文件
@@ -132,7 +132,8 @@ function createDefaultOptions() {
     dbName: "acct_account",
     dbUrl: "",
     hasExplicitDbUrl: false,
-    redisUrl: "redis://127.0.0.1:6379",
+    redisUrl: "",
+    hasExplicitRedisUrl: false,
     out: ".env.local",
     dryRun: false,
     force: false,
@@ -143,6 +144,7 @@ function createDefaultOptions() {
 function applyDerivedDefaults(options, providedKeys) {
   options.composeProjectName = normalizeComposeProjectName(options.prefix);
   options.hasExplicitDbUrl = providedKeys.has("dbUrl");
+  options.hasExplicitRedisUrl = providedKeys.has("redisUrl");
 
   if (!providedKeys.has("dbName")) {
     options.dbName = deriveDatabaseName(options.prefix);
@@ -156,7 +158,13 @@ function applyDerivedDefaults(options, providedKeys) {
   if (!providedKeys.has("adminCode") && providedKeys.has("code")) {
     options.adminCode = `${options.code} ADMIN`;
   }
-  if (!providedKeys.has("adminCookie") && providedKeys.has("cookie")) {
+  if (!providedKeys.has("cookie") && providedKeys.has("prefix")) {
+    options.cookie = `${options.prefix}_session`;
+  }
+  if (
+    !providedKeys.has("adminCookie") &&
+    (providedKeys.has("cookie") || providedKeys.has("prefix"))
+  ) {
     options.adminCookie = deriveScopedName(options.cookie, "session");
   }
   if (!providedKeys.has("localeCookie") && providedKeys.has("prefix")) {
@@ -291,6 +299,7 @@ function generateIndependentSecrets() {
   const webhookEncryptionKey = randomBytes(32).toString("hex");
   const metricsBearerToken = randomBytes(32).toString("hex");
   const dbPassword = randomBytes(24).toString("hex");
+  const redisPassword = randomBytes(24).toString("hex");
   // 生成满足强密码规则（大小写 + 数字 + 长度 >= 8）的随机初始超管密码
   const adminInitPassword = `Aa1-${randomBytes(12).toString("base64url")}`;
   return {
@@ -299,6 +308,7 @@ function generateIndependentSecrets() {
     webhookEncryptionKey,
     metricsBearerToken,
     dbPassword,
+    redisPassword,
     adminInitPassword,
   };
 }
@@ -307,6 +317,9 @@ function renderEnvContent(options, secrets) {
   const effectiveDbUrl = options.hasExplicitDbUrl
     ? options.dbUrl
     : `postgresql://portal:${secrets.dbPassword}@127.0.0.1:5432/${options.dbName}`;
+  const effectiveRedisUrl = options.hasExplicitRedisUrl
+    ? options.redisUrl
+    : `redis://:${secrets.redisPassword}@127.0.0.1:6379`;
 
   const lines = [
     `# 自动生成的双端独立衍生项目环境配置（请勿将真实密钥提交至 Git）`,
@@ -317,11 +330,15 @@ function renderEnvContent(options, secrets) {
     `POSTGRES_USER="portal"`,
     `POSTGRES_PASSWORD="${secrets.dbPassword}"`,
     `POSTGRES_DB="${sanitizeEnvValue(options.dbName)}"`,
+    `POSTGRES_BIND_HOST="127.0.0.1"`,
     `POSTGRES_PORT="5432"`,
     `DATABASE_URL="${sanitizeEnvValue(effectiveDbUrl)}"`,
     `DB_POOL_MAX="20"`,
     `DB_PREPARE="true"`,
-    `REDIS_URL="${sanitizeEnvValue(options.redisUrl)}"`,
+    `DB_STATEMENT_TIMEOUT_MS="15000"`,
+    `REDIS_PASSWORD="${secrets.redisPassword}"`,
+    `REDIS_URL="${sanitizeEnvValue(effectiveRedisUrl)}"`,
+    `REDIS_BIND_HOST="127.0.0.1"`,
     `REDIS_PORT="6379"`,
     `CACHE_KEY_PREFIX="${sanitizeEnvValue(options.prefix)}"`,
     `PORTAL_PORT="${sanitizeEnvValue(options.portalPort)}"`,
@@ -443,7 +460,7 @@ function main() {
       `  后台隔离：adminCookie=${options.adminCookie}, adminLocaleCookie=${options.adminLocaleCookie}\n` +
       `  初始超管：${options.adminEmail.trim().toLowerCase()}（已自动生成随机强密码写入配置文件）\n` +
       `  共享前缀：prefix=${options.prefix}\n` +
-      `  独立密钥：已自动生成双独立 48 字节高熵 JWT 密钥、32 字节 Webhook 加密密钥、32 字节 Metrics 令牌与随机数据库密码\n`
+      `  独立密钥：已自动生成双独立 48 字节高熵 JWT 密钥、32 字节 Webhook 加密密钥、32 字节 Metrics 令牌与随机数据库/Redis 密码\n`
   );
 }
 

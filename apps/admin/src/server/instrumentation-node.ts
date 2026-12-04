@@ -7,5 +7,9 @@ export async function registerAdminNodeInstrumentation(): Promise<void> {
   await registerNodeInstrumentation({
     scope: "admin/instrumentation",
     readyMessage: "管理后台服务端运行底座已就绪",
+    preflight: {
+      requireUserSecret: false,
+      requireAdminSecret: true,
+    },
   });
 }

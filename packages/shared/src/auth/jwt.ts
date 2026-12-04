@@ -1,3 +1,5 @@
+import type { JSONWebKeySet } from "jose";
+import { createLocalJWKSet } from "jose/jwks/local";
 import { SignJWT } from "jose/jwt/sign";
 import { jwtVerify } from "jose/jwt/verify";
 
@@ -354,17 +356,17 @@ export async function signSessionToken(params: {
 
 /**
  * 验签并解析门户会话 JWT（纯 Web Crypto 实现，可安全导入 Next.js Edge Middleware）
- * - 拒绝显式存在但非 "portal" 的 aud（彻底拦截 aud="admin" 跨端穿透）
- * - 兼容无 aud 声明的存量门户令牌；任意篡改、过期或载荷缺损均静默返回 null
+ * - 严格强制校验 aud="portal"（拒绝缺失 aud 或非 portal 受众的跨端/历史令牌）
+ * - 任意篡改、过期或载荷缺损均静默返回 null
  */
 export async function verifySessionToken(
   token: string | undefined | null
 ): Promise<SessionPayload | null> {
-  const verified = await verifyJwtToken(token, { secretEnvKey: "JWT_SECRET" });
-  if (!verified) {
-    return null;
-  }
-  if (verified.aud !== undefined && verified.aud !== PORTAL_JWT_AUDIENCE) {
+  const verified = await verifyJwtToken(token, {
+    secretEnvKey: "JWT_SECRET",
+    audience: PORTAL_JWT_AUDIENCE,
+  });
+  if (!verified || verified.aud !== PORTAL_JWT_AUDIENCE) {
     return null;
   }
   return {
@@ -374,6 +376,37 @@ export async function verifySessionToken(
     iat: verified.iat,
     exp: verified.exp,
   };
+}
+
+/** OIDC JWKS 公钥集最小契约 */
+export interface OidcJwkSet {
+  keys: Array<Record<string, unknown>>;
+}
+
+/** OIDC ID Token JWS 签名与声明校验参数 */
+export interface VerifyOidcIdTokenParams {
+  idToken: string;
+  jwks: OidcJwkSet;
+  issuer?: string | string[];
+  audience: string;
+}
+
+/**
+ * 基于 OIDC 提供商 JWKS 公钥集验证 ID Token 的 JWS 数字签名及 exp/nbf/aud/iss 声明：
+ * - 自动拒绝 alg="none" 与无匹配签名密钥的伪造令牌
+ * - 纯 Web Crypto 实现，可在共享层安全复用
+ */
+export async function verifyOidcIdToken(
+  params: VerifyOidcIdTokenParams
+): Promise<Record<string, unknown>> {
+  const keyResolver = createLocalJWKSet(
+    params.jwks as unknown as JSONWebKeySet
+  );
+  const { payload } = await jwtVerify(params.idToken, keyResolver, {
+    audience: params.audience,
+    ...(params.issuer ? { issuer: params.issuer } : {}),
+  });
+  return payload as Record<string, unknown>;
 }
 
 function isTrustProxyEnabled(): boolean {

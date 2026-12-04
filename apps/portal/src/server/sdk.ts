@@ -22,8 +22,12 @@ import {
   encodeKeysetCursor,
 } from "@account-system/shared/pagination";
 import {
+  createCacheWebhookReplayStore,
   dispatchAccountEvent,
+  verifyWebhookDelivery,
   verifyWebhookSignature,
+  type VerifyWebhookDeliveryParams,
+  type WebhookReplayStore,
 } from "@account-system/shared/webhooks";
 import {
   auditLogRepository,
@@ -85,6 +89,7 @@ export {
   apiSuccess,
   buildCacheKey,
   createAuthApiHandler,
+  createCacheWebhookReplayStore,
   createPublicApiHandler,
   decodeKeysetCursor,
   dispatchAccountEvent,
@@ -96,7 +101,10 @@ export {
   parseUuidPathParam,
   recordAuthEventMetric,
   verifySessionToken,
+  verifyWebhookDelivery,
   verifyWebhookSignature,
   type AuthenticatedUser,
   type RecordAuditLogInput,
+  type VerifyWebhookDeliveryParams,
+  type WebhookReplayStore,
 };

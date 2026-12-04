@@ -5,7 +5,7 @@ import { NextRequest } from "next/server";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { v7 as uuidv7 } from "uuid";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   ADMIN_AUTH_COOKIE_NAME,
@@ -47,6 +47,7 @@ import {
   extractClientIp,
   getMemoryCacheSize,
   getMemorySecurityCacheSize,
+  getRedisInstance,
   isSecurityCriticalCacheKey,
   MAX_MEMORY_CACHE_KEYS,
   MAX_MEMORY_SECURITY_CACHE_KEYS,
@@ -380,6 +381,66 @@ describe("@account-system/shared 滑动窗口限流与 extractClientIp", () => {
     expect(cpBlocked.blockedBy).toBe("subject");
   });
 
+  it("Redis 异常时登录与改密限流应降级至进程内滑动窗口并持续拦截超限请求", async () => {
+    const prevRedisUrl = process.env.REDIS_URL;
+    await closeCache();
+    clearMemoryCache();
+    process.env.REDIS_URL = "redis://127.0.0.1:6399";
+    const redisClient = getRedisInstance();
+    expect(redisClient).not.toBeNull();
+
+    const connectSpy = vi
+      .spyOn(redisClient!, "connect")
+      .mockRejectedValue(new Error("Redis unavailable"));
+    const evalSpy = vi
+      .spyOn(redisClient!, "eval")
+      .mockRejectedValue(new Error("Redis unavailable"));
+
+    try {
+      const degradeEmail = "degrade-login@example.com";
+      for (let i = 0; i < 5; i += 1) {
+        expect(
+          (await checkLoginRateLimit({ ip: "10.4.0.1", email: degradeEmail }))
+            .allowed
+        ).toBe(true);
+      }
+      const loginBlocked = await checkLoginRateLimit({
+        ip: "10.4.0.1",
+        email: degradeEmail,
+      });
+      expect(loginBlocked.allowed).toBe(false);
+      expect(loginBlocked.blockedBy).toBe("email");
+
+      const degradeSubject = uuidv7();
+      for (let i = 0; i < 5; i += 1) {
+        expect(
+          (
+            await checkChangePasswordRateLimit({
+              ip: "10.4.0.2",
+              subjectId: degradeSubject,
+            })
+          ).allowed
+        ).toBe(true);
+      }
+      const pwdBlocked = await checkChangePasswordRateLimit({
+        ip: "10.4.0.2",
+        subjectId: degradeSubject,
+      });
+      expect(pwdBlocked.allowed).toBe(false);
+      expect(pwdBlocked.blockedBy).toBe("subject");
+    } finally {
+      connectSpy.mockRestore();
+      evalSpy.mockRestore();
+      if (prevRedisUrl === undefined) {
+        delete process.env.REDIS_URL;
+      } else {
+        process.env.REDIS_URL = prevRedisUrl;
+      }
+      await closeCache();
+      clearMemoryCache();
+    }
+  });
+
   it("extractClientIp 应严格受 TRUST_PROXY 门控并拦截非法或超长脏头", () => {
     const spoofedReq = new Request("http://localhost:3000/api/auth/login", {
       headers: {
@@ -490,7 +551,7 @@ describe("@account-system/shared HTTP 边界（CSRF 全方案、parseJsonBody �
       ).ok
     ).toBe(false);
 
-    // 4. 无 Origin 头但 Sec-Fetch-Site: cross-site 拒绝；服务端无头直调仍放行
+    // 4. 无 Origin 头但 Sec-Fetch-Site: cross-site 拒绝；Referer 来源兜底校验；无 Origin/Referer 服务端直调放行
     expect(
       verifyCsrfOrigin(
         new Request("https://app.example.com/api/account", {
@@ -499,6 +560,39 @@ describe("@account-system/shared HTTP 边界（CSRF 全方案、parseJsonBody �
         })
       ).ok
     ).toBe(false);
+    expect(
+      verifyCsrfOrigin(
+        new Request("https://app.example.com/api/account", {
+          method: "POST",
+          headers: {
+            host: "app.example.com",
+            referer: "https://evil.example.com/phish",
+          },
+        })
+      ).ok
+    ).toBe(false);
+    expect(
+      verifyCsrfOrigin(
+        new Request("https://app.example.com/api/account", {
+          method: "POST",
+          headers: {
+            host: "app.example.com",
+            referer: "not-a-valid-url",
+          },
+        })
+      ).ok
+    ).toBe(false);
+    expect(
+      verifyCsrfOrigin(
+        new Request("https://app.example.com/api/account", {
+          method: "POST",
+          headers: {
+            host: "app.example.com",
+            referer: "https://app.example.com/dashboard/security",
+          },
+        })
+      ).ok
+    ).toBe(true);
     expect(
       verifyCsrfOrigin(
         new Request("https://app.example.com/api/account", { method: "POST" })
@@ -708,7 +802,7 @@ describe("@account-system/shared HTTP 边界（CSRF 全方案、parseJsonBody �
 });
 
 describe("@account-system/shared JWT 双向受众隔离、Cookie 安全门控与 Edge Request-Id", () => {
-  it("signSessionToken 应签发 aud='portal'，verifySessionToken 拦截 aud='admin' 并兼容无 aud 存量令牌", async () => {
+  it("signSessionToken 应签发 aud='portal'，verifySessionToken 拦截 aud='admin' 及缺失 aud 的非标准令牌", async () => {
     const userId = uuidv7();
     const portalSigned = await signSessionToken({
       userId,
@@ -736,14 +830,14 @@ describe("@account-system/shared JWT 双向受众隔离、Cookie 安全门控与
       verifySessionToken(crossAudAdminToken.token)
     ).resolves.toBeNull();
 
-    // 存量无 aud 门户令牌向后兼容放行
-    const legacyNoAudToken = await signJwtToken({
+    // 严格强制 aud="portal"：缺失 aud 声明的历史或非法令牌必须拒绝
+    const noAudToken = await signJwtToken({
       subject: userId,
       sessionVersion: 1,
       secretEnvKey: "JWT_SECRET",
     });
-    const verifiedLegacy = await verifySessionToken(legacyNoAudToken.token);
-    expect(verifiedLegacy?.sub).toBe(userId);
+    const verifiedNoAud = await verifySessionToken(noAudToken.token);
+    expect(verifiedNoAud).toBeNull();
 
     // 后台独立密钥与受众隔离
     const adminSigned = await signJwtToken({
@@ -981,6 +1075,7 @@ describe("@account-system/shared 校验策略、工具函数、预检与配置�
         REDIS_URL: "redis://redis:6379",
         APP_DEMO_MODE: "false",
         ADMIN_DEMO_MODE: "false",
+        TRUST_PROXY: "true",
         ALLOWED_ORIGINS: "https://app.example.com",
       },
       { requireAdminSecret: true }
@@ -988,6 +1083,31 @@ describe("@account-system/shared 校验策略、工具函数、预检与配置�
     expect(healthy.ok).toBe(true);
     expect(healthy.errors).toHaveLength(0);
     expect(healthy.warnings).toHaveLength(0);
+
+    // 生产态开启 HTTPS 外链但未显式信任代理、或沿用默认超管初始口令时应发出结构化告警
+    const proxyAndDefaultPassWarn = runProductionPreflight(
+      {
+        NODE_ENV: "production",
+        JWT_SECRET: strongUser,
+        ADMIN_JWT_SECRET: strongAdmin,
+        DATABASE_URL: "postgresql://portal:strong_pass@db:5432/account_portal",
+        REDIS_URL: "redis://redis:6379",
+        APP_DEMO_MODE: "false",
+        ADMIN_DEMO_MODE: "false",
+        TRUST_PROXY: "false",
+        APP_BASE_URL: "https://app.example.com",
+        ALLOWED_ORIGINS: "https://app.example.com",
+        ADMIN_INIT_PASSWORD: "AdminPass123!",
+      },
+      { requireAdminSecret: true }
+    );
+    expect(proxyAndDefaultPassWarn.ok).toBe(true);
+    expect(proxyAndDefaultPassWarn.warnings.map((w) => w.code)).toContain(
+      "HTTPS_WITHOUT_TRUST_PROXY"
+    );
+    expect(proxyAndDefaultPassWarn.warnings.map((w) => w.code)).toContain(
+      "ADMIN_INIT_PASSWORD_DEFAULT"
+    );
   });
 
   it("共享工具（日志脱敏、密码信号量、DB 辅助与 next-config 工厂）应符合契约", async () => {
@@ -1055,6 +1175,54 @@ describe("@account-system/shared 校验策略、工具函数、预检与配置�
     expect(headerMap.get("Strict-Transport-Security")).toContain(
       "max-age=31536000"
     );
+
+    // 生产环境下默认开启 HSTS；显式设置 ENABLE_HSTS="false" 可关闭
+    const prodDefaultHstsConfig = withEnvOverrides(
+      { NODE_ENV: "production", ENABLE_HSTS: undefined },
+      () =>
+        nextConfigFactory.createAppNextConfig({
+          appDir: fakeAppDir,
+        })
+    );
+    const prodDefaultHeaderRows = (await prodDefaultHstsConfig.headers?.()) ?? [];
+    expect(prodDefaultHeaderRows.length).toBeGreaterThan(0);
+    const defaultHstsMap = new Map(
+      prodDefaultHeaderRows[0].headers.map((h: { key: string; value: string }) => [
+        h.key,
+        h.value,
+      ])
+    );
+    expect(defaultHstsMap.get("Strict-Transport-Security")).toContain(
+      "max-age=31536000"
+    );
+
+    const prodDisabledHstsConfig = withEnvOverrides(
+      { NODE_ENV: "production", ENABLE_HSTS: "false" },
+      () =>
+        nextConfigFactory.createAppNextConfig({
+          appDir: fakeAppDir,
+        })
+    );
+    const prodDisabledHeaderRows =
+      (await prodDisabledHstsConfig.headers?.()) ?? [];
+    expect(prodDisabledHeaderRows.length).toBeGreaterThan(0);
+    const disabledHstsMap = new Map(
+      prodDisabledHeaderRows[0].headers.map(
+        (h: { key: string; value: string }) => [h.key, h.value]
+      )
+    );
+    expect(disabledHstsMap.has("Strict-Transport-Security")).toBe(false);
+
+    // 环境变量 DB_STATEMENT_TIMEOUT_MS 默认 15000ms，支持显式设 0 关闭以兼容 PgBouncer
+    withEnvOverrides({ DB_STATEMENT_TIMEOUT_MS: undefined }, () => {
+      expect(getServerEnv().DB_STATEMENT_TIMEOUT_MS).toBe(15_000);
+    });
+    withEnvOverrides({ DB_STATEMENT_TIMEOUT_MS: "0" }, () => {
+      expect(getServerEnv().DB_STATEMENT_TIMEOUT_MS).toBe(0);
+    });
+    withEnvOverrides({ DB_STATEMENT_TIMEOUT_MS: "30000" }, () => {
+      expect(getServerEnv().DB_STATEMENT_TIMEOUT_MS).toBe(30_000);
+    });
 
     // 水合安全 <LocalizedDateTime /> 在 SSR 下固定输出 UTC 与语义化 <time dateTime="...">
     const ssrMarkup = renderToStaticMarkup(

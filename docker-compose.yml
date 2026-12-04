@@ -5,15 +5,22 @@ services:
   db:
     image: postgres:19-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-portal}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-portal_secret_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 不能为空}
       POSTGRES_DB: ${POSTGRES_DB:-account_portal}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       # PG 18/19+ 官方容器镜像将数据目录按主版本组织于 /var/lib/postgresql/<major>/docker，须直接挂载 /var/lib/postgresql
       - pg_data:/var/lib/postgresql
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
     healthcheck:
       test:
         [
@@ -28,16 +35,26 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # 开启 AOF 持久化与 256MB LRU 淘汰策略，支撑双端共享资料缓存、登录限流与跨端会话黑名单
+    security_opt:
+      - no-new-privileges:true
+    # 开启 AOF 持久化、密码保护与 noeviction 淘汰策略，防止黑名单/OTP 等安全关键键被驱逐
     command: >
       redis-server
       --appendonly yes
       --maxmemory 256mb
-      --maxmemory-policy allkeys-lru
+      --maxmemory-policy noeviction
+      --requirepass "${REDIS_PASSWORD:?REDIS_PASSWORD 不能为空}"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD 不能为空}
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "${REDIS_BIND_HOST:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384M
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -60,6 +77,12 @@ services:
         NEXT_PUBLIC_DEMO_EMAIL: ${NEXT_PUBLIC_DEMO_EMAIL:-}
         NEXT_PUBLIC_DEMO_PASSWORD: ${NEXT_PUBLIC_DEMO_PASSWORD:-}
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
     ports:
       - "${PORTAL_PORT:-3000}:3000"
     depends_on:
@@ -82,14 +105,15 @@ services:
       # 与 admin 共用同一 CACHE_KEY_PREFIX，确保后台封禁/改密/改资料实时失效门户缓存与会话
       CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-acct}
       # 共享数据库与 Redis（接入 PgBouncer 事务池时将 DB_PREPARE 设为 false）
-      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 不能为空}@db:5432/${POSTGRES_DB:-account_portal}
       DB_POOL_MAX: ${DB_POOL_MAX:-20}
       DB_PREPARE: ${DB_PREPARE:-true}
-      REDIS_URL: redis://redis:6379
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-15000}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 不能为空}@redis:6379
       # 门户对外基准地址（用于 OAuth 2.0 / OIDC 回调 URL；留空时从请求头推导）
       APP_BASE_URL: ${APP_BASE_URL:-}
       # 门户独立 JWT 签名密钥（最小权限：仅注入门户容器，不注入 ADMIN_JWT_SECRET）
-      JWT_SECRET: ${JWT_SECRET:-replace-with-at-least-32-chars-production-secret}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET 不能为空}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
       COOKIE_SECURE: ${COOKIE_SECURE:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
@@ -126,12 +150,17 @@ services:
       NEXT_PUBLIC_DEMO_EMAIL: ${NEXT_PUBLIC_DEMO_EMAIL:-}
       NEXT_PUBLIC_DEMO_PASSWORD: ${NEXT_PUBLIC_DEMO_PASSWORD:-}
       # SMTP 邮件服务与邮箱注册域名白名单（SMTP_FROM 未填时回退 SMTP_USER；EXTRA_ALLOWED_EMAIL_DOMAINS="*" 放行全部合规域名）
-      SMTP_SERVER: ${SMTP_SERVER:-smtp.example.com}
+      SMTP_SERVER: ${SMTP_SERVER:-}
       SMTP_PORT: ${SMTP_PORT:-465}
-      SMTP_USER: ${SMTP_USER:-noreply@example.com}
-      SMTP_PASS: ${SMTP_PASS:-replace-with-smtp-auth-code}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-}
       EXTRA_ALLOWED_EMAIL_DOMAINS: ${EXTRA_ALLOWED_EMAIL_DOMAINS:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/ready || exit 1"]
       interval: 15s
@@ -154,6 +183,12 @@ services:
         NEXT_PUBLIC_ADMIN_DEMO_EMAIL: ${NEXT_PUBLIC_ADMIN_DEMO_EMAIL:-}
         NEXT_PUBLIC_ADMIN_DEMO_PASSWORD: ${NEXT_PUBLIC_ADMIN_DEMO_PASSWORD:-}
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
     ports:
       - "${ADMIN_PORT:-3001}:3001"
     depends_on:
@@ -176,12 +211,13 @@ services:
       # 与 portal 共享同一 CACHE_KEY_PREFIX，驱动跨端缓存失效与会话即时吊销
       CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-acct}
       # 共享数据库与 Redis
-      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 不能为空}@db:5432/${POSTGRES_DB:-account_portal}
       DB_POOL_MAX: ${DB_POOL_MAX:-20}
       DB_PREPARE: ${DB_PREPARE:-true}
-      REDIS_URL: redis://redis:6379
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-15000}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD 不能为空}@redis:6379
       # 后台独立 JWT 签名密钥（最小权限：仅注入后台容器，不注入门户 JWT_SECRET）
-      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-replace-with-independent-admin-jwt-secret-at-least-32-chars}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?ADMIN_JWT_SECRET 不能为空}
       ADMIN_JWT_EXPIRES_IN: ${ADMIN_JWT_EXPIRES_IN:-12h}
       COOKIE_SECURE: ${COOKIE_SECURE:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
@@ -205,6 +241,11 @@ services:
       NEXT_PUBLIC_ADMIN_DEMO_MODE: ${NEXT_PUBLIC_ADMIN_DEMO_MODE:-false}
       NEXT_PUBLIC_ADMIN_DEMO_EMAIL: ${NEXT_PUBLIC_ADMIN_DEMO_EMAIL:-}
       NEXT_PUBLIC_ADMIN_DEMO_PASSWORD: ${NEXT_PUBLIC_ADMIN_DEMO_PASSWORD:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/ready || exit 1"]
       interval: 15s
@@ -213,29 +254,77 @@ services:
       start_period: 20s
 
   # 可选常驻 Webhook 重试队列消费 Worker（通过 docker compose --profile worker up -d 按需启停）
-  # 复用 builder 阶段完整 workspace 与 tsx 运行时，按最小权限仅注入数据库与 Webhook 加密解密配置
+  # 使用独立非 root worker 运行镜像（仅含生产依赖与 esbuild 产物，最小权限仅注入数据库与 Webhook 加密解密配置）
   webhook-worker:
     build:
       context: .
       dockerfile: apps/admin/Dockerfile
-      target: builder
+      target: worker
     profiles:
       - worker
     restart: unless-stopped
-    command: ["pnpm", "webhook:worker"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
     depends_on:
       db:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 不能为空}@db:5432/${POSTGRES_DB:-account_portal}
       DB_POOL_MAX: ${DB_POOL_MAX:-10}
       DB_PREPARE: ${DB_PREPARE:-true}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-15000}
       WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:-}
       WEBHOOK_ALLOW_PRIVATE_URLS: ${WEBHOOK_ALLOW_PRIVATE_URLS:-false}
       WEBHOOK_DELIVERY_RETENTION_DAYS: ${WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
       WEBHOOK_WORKER_INTERVAL_MS: ${WEBHOOK_WORKER_INTERVAL_MS:-10000}
       WEBHOOK_WORKER_BATCH_SIZE: ${WEBHOOK_WORKER_BATCH_SIZE:-50}
+
+  # 可选一次性历史数据无锁分批清理服务（通过 docker compose --profile cleanup run --rm db-cleanup 按需执行）
+  db-cleanup:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+      target: worker
+    profiles:
+      - cleanup
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    command: ["node", "packages/shared/dist/db-cleanup.mjs"]
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 不能为空}@db:5432/${POSTGRES_DB:-account_portal}
+      DB_POOL_MAX: ${DB_POOL_MAX:-5}
+      DB_PREPARE: ${DB_PREPARE:-true}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-15000}
+      SESSION_RETENTION_DAYS: ${SESSION_RETENTION_DAYS:-30}
+      AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-180}
+      ADMIN_AUDIT_LOG_RETENTION_DAYS: ${ADMIN_AUDIT_LOG_RETENTION_DAYS:-365}
+      WEBHOOK_DELIVERY_RETENTION_DAYS: ${WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
 
 volumes:
   pg_data:

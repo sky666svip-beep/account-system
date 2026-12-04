@@ -281,7 +281,7 @@ export async function logoutAdmin(
 /**
  * 管理后台服务端完整鉴权校验：
  * 1. 验证 ADMIN_JWT_SECRET 签名、aud="admin" 与合法 role 声明
- * 2. 检查 Redis admin:revoked:{jti} 黑名单
+ * 2. 检查 Redis admin:revoked:{jti} 黑名单（Redis 异常时降级直连 DB 校验）
  * 3. 单次 LEFT JOIN 联查确认管理员活跃/版本/角色一致，且对应 admin_sessions 记录存在、未吊销、未过期（杜绝游离令牌与 Redis 丢键复活）
  * 4. 异步 5 分钟写削峰更新 admin_sessions.last_active_at
  */
@@ -293,9 +293,23 @@ export async function getAuthenticatedAdmin(
     return null;
   }
 
-  const revoked = await isAdminTokenRevoked(payload.jti);
-  if (revoked) {
-    return null;
+  let redisHealthy = true;
+  try {
+    const revoked = await isAdminTokenRevoked(payload.jti);
+    if (revoked) {
+      return null;
+    }
+  } catch (error) {
+    redisHealthy = false;
+    logger.warn(
+      "admin-auth.service",
+      "校验管理员会话黑名单缓存异常，已降级回源数据库联查会话状态",
+      {
+        error,
+        adminId: payload.sub,
+        jti: payload.jti,
+      }
+    );
   }
 
   const record = await adminUserRepository.findSafeByIdWithSession(
@@ -320,6 +334,15 @@ export async function getAuthenticatedAdmin(
     session.revokedAt !== null ||
     session.expiresAt <= new Date()
   ) {
+    if (redisHealthy && session?.revokedAt !== null && session) {
+      const remainingSeconds = Math.max(
+        1,
+        payload.exp - Math.floor(Date.now() / 1000)
+      );
+      void cacheClient
+        .set(buildAdminRevokedTokenKey(payload.jti), "1", remainingSeconds)
+        .catch(() => {});
+    }
     return null;
   }
 

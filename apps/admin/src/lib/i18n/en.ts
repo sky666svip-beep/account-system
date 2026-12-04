@@ -702,6 +702,12 @@ export const enDictionary: AdminDictionary = {
         "WEBHOOK_ALLOW_PRIVATE_URLS=true is active in production, allowing HTTP and private/internal webhook targets (SSRF risk).",
       WEBHOOK_ENCRYPTION_KEY_WEAK:
         "WEBHOOK_ENCRYPTION_KEY is shorter than 32 bytes or uses a placeholder secret. Replace with a high-entropy random secret.",
+      METRICS_BEARER_TOKEN_WEAK:
+        "METRICS_BEARER_TOKEN is shorter than 32 bytes or uses a placeholder token. Replace with a high-entropy random token.",
+      HTTPS_WITHOUT_TRUST_PROXY:
+        "APP_BASE_URL uses https:// in production while TRUST_PROXY is disabled. Set TRUST_PROXY=true behind a reverse proxy to preserve client IP and CSRF origin checks.",
+      ADMIN_INIT_PASSWORD_DEFAULT:
+        "ADMIN_INIT_PASSWORD uses a default or weak password in production. Replace it with a strong password and remove it after initialization.",
     },
     preflightUnknownIssue:
       "Environment compliance check failed. Verify the corresponding configuration variable.",

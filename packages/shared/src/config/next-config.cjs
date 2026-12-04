@@ -29,12 +29,12 @@ function findWorkspaceRootSync(startDir) {
   }
 }
 
-function isTruthyEnv(rawValue) {
+function isFalsyEnv(rawValue) {
   if (typeof rawValue !== "string") {
     return false;
   }
   const normalized = rawValue.trim().toLowerCase();
-  return normalized === "true" || normalized === "1" || normalized === "yes";
+  return normalized === "false" || normalized === "0" || normalized === "no";
 }
 
 function loadCascadingEnvFiles(appDir, workspaceRoot) {
@@ -73,10 +73,11 @@ function createAppNextConfig(options) {
   loadCascadingEnvFiles(resolvedAppDir, workspaceRoot);
 
   const isProd = process.env.NODE_ENV === "production";
+  // 生产环境默认下发 HSTS（RFC 6797 下纯 HTTP 本地/CI 自动忽略），允许显式设置 ENABLE_HSTS="false" 关闭
   const shouldEnableHsts =
     typeof options.enableHsts === "boolean"
       ? isProd && options.enableHsts
-      : isProd && isTruthyEnv(process.env.ENABLE_HSTS);
+      : isProd && !isFalsyEnv(process.env.ENABLE_HSTS);
 
   const contentSecurityPolicy = [
     "default-src 'self'",

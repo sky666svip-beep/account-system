@@ -7,6 +7,8 @@ import type { AdminRole } from "../types";
 import {
   closeDatabase,
   db,
+  DEMO_ADMIN_SEED,
+  DEMO_USER_SEED,
   ensureAllTablesExist,
   getDbMode,
   resolveDemoUserSeed,
@@ -18,6 +20,48 @@ import { adminUsers, users } from "./schema";
 
 export type { SeedAdminOptions, SeedUserOptions };
 
+const SEED_PLACEHOLDER_PATTERNS = [
+  "replace-with",
+  "change-me",
+  "change_me",
+  "dev-local",
+  "dev-fallback",
+] as const;
+
+function assertSafeProductionSeedPassword(params: {
+  explicitPassword?: string;
+  envPassword?: string;
+  defaultPassword: string;
+  envKey: string;
+}): void {
+  if (process.env.NODE_ENV !== "production") {
+    return;
+  }
+
+  const raw = params.explicitPassword?.trim() || params.envPassword?.trim() || "";
+  if (!raw) {
+    throw new Error(
+      `生产环境执行种子初始化必须显式配置 ${params.envKey}，严禁写入内置默认口令`
+    );
+  }
+
+  const lower = raw.toLowerCase();
+  const hasPlaceholder = SEED_PLACEHOLDER_PATTERNS.some((pattern) =>
+    lower.includes(pattern)
+  );
+  const meetsComplexity =
+    raw.length >= 8 &&
+    /[A-Z]/.test(raw) &&
+    /[a-z]/.test(raw) &&
+    /\d/.test(raw);
+
+  if (raw === params.defaultPassword || hasPlaceholder || !meetsComplexity) {
+    throw new Error(
+      `生产环境严禁使用默认、占位或弱种子口令（${params.envKey} 须至少 8 位且包含大小写字母与数字）`
+    );
+  }
+}
+
 /**
  * 幂等写入或重置默认演示用户（兼容 PostgreSQL 与 PGlite）
  * 支持显式参数与 DEMO_USER_EMAIL / DEMO_USER_PASSWORD / DEMO_USER_NAME 环境变量覆盖
@@ -27,6 +71,13 @@ export async function seedDemoUser(options?: SeedUserOptions): Promise<{
   email: string;
   mode: "postgres" | "pglite";
 }> {
+  assertSafeProductionSeedPassword({
+    explicitPassword: options?.password,
+    envPassword: process.env.DEMO_USER_PASSWORD,
+    defaultPassword: DEMO_USER_SEED.password,
+    envKey: "DEMO_USER_PASSWORD",
+  });
+
   const mode = getDbMode();
   await ensureAllTablesExist();
 
@@ -82,6 +133,13 @@ export async function seedInitialAdmin(
   role: AdminRole;
   mode: "postgres" | "pglite";
 }> {
+  assertSafeProductionSeedPassword({
+    explicitPassword: options?.password,
+    envPassword: process.env.ADMIN_INIT_PASSWORD,
+    defaultPassword: DEMO_ADMIN_SEED.password,
+    envKey: "ADMIN_INIT_PASSWORD",
+  });
+
   const mode = getDbMode();
   await ensureAllTablesExist();
 

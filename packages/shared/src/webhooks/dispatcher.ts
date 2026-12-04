@@ -1,8 +1,12 @@
+import type { LookupAddress, LookupOneOptions } from "node:dns";
+import http from "node:http";
+import https from "node:https";
+import { isIP } from "node:net";
 import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { v7 as uuidv7 } from "uuid";
 import { db, ensureDatabaseReady, getDbMode } from "../db";
 import { webhookDeliveries, webhookEndpoints } from "../db/schema";
-import { DomainServiceError } from "../http/api-boundary";
+import { DomainServiceError } from "../http/errors";
 import { logger } from "../http/logger";
 import { recordWebhookDeliveryMetric } from "../observability/metrics";
 import type { WebhookDeliveryStatus, WebhookTestPingResult } from "../types";
@@ -36,6 +40,7 @@ const DEFAULT_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_BACKOFF_MAX_MS = 3_600_000;
 const MAX_ERROR_MESSAGE_LENGTH = 512;
 const WORKER_DELIVERY_CONCURRENCY = 5;
+const DEFAULT_INITIAL_DISPATCH_CONCURRENCY = 10;
 
 export interface WebhookEventEnvelope<
   TData extends Record<string, unknown> = Record<string, unknown>,
@@ -64,6 +69,8 @@ export interface DeliverWebhookOptions {
 export interface DispatchWebhookOptions extends DeliverWebhookOptions {
   /** 是否等待首次投递完成（默认 false，异步非阻断不拖慢业务接口） */
   awaitDelivery?: boolean;
+  /** 首次扇出最大在途并发数（默认 10，防止订阅端点较多时打满出站连接） */
+  concurrency?: number;
 }
 
 export interface WebhookDeliveryAttemptResult {
@@ -115,6 +122,38 @@ function extractRows<T>(result: unknown): T[] {
   return [];
 }
 
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const workerCount = Math.min(
+    Math.max(1, Math.floor(concurrency)),
+    items.length
+  );
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      try {
+        const value = await worker(items[current]);
+        results[current] = { status: "fulfilled", value };
+      } catch (reason) {
+        results[current] = { status: "rejected", reason };
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
 /**
  * 计算指数退避 + Full Jitter 延迟时间（毫秒）：
  * delay = random(1 .. min(maxMs, baseMs * 2^(attempt - 1)))
@@ -131,6 +170,88 @@ export function computeBackoffDelayMs(
   const ceiling = Math.min(safeMax, safeBase * 2 ** (safeAttempt - 1));
   const jitter = Math.min(1, Math.max(0, randomFn()));
   return Math.min(ceiling, Math.max(1, Math.floor(jitter * ceiling)));
+}
+
+function createPinnedDnsLookup(resolvedAddresses: readonly string[]) {
+  const candidates: LookupAddress[] = resolvedAddresses.map((address) => ({
+    address,
+    family: isIP(address) === 6 ? 6 : 4,
+  }));
+
+  return (
+    _hostname: string,
+    lookupOptions: LookupOneOptions & { all?: boolean },
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address: string | LookupAddress[],
+      family?: number
+    ) => void
+  ): void => {
+    if (candidates.length === 0) {
+      callback(new Error("缺少已校验的 Webhook 目标 IP"), "");
+      return;
+    }
+    if (lookupOptions && lookupOptions.all) {
+      callback(null, candidates);
+      return;
+    }
+    const primary = candidates[0];
+    callback(null, primary.address, primary.family);
+  };
+}
+
+/**
+ * 使用已校验解析的 IP 地址直连投递 Webhook（DNS Pinning）：
+ * - 消除 SSRF 校验与实际网络连接之间的 DNS Rebinding 窗口
+ * - 强制禁止跟随 3xx 重定向，与 fetch(..., { redirect: "error" }) 语义一致
+ */
+function postWebhookWithPinnedDns(params: {
+  url: URL;
+  resolvedAddresses: readonly string[];
+  headers: Record<string, string>;
+  body: string;
+  timeoutMs: number;
+}): Promise<{ status: number }> {
+  const bodyBuffer = Buffer.from(params.body, "utf8");
+  const isHttps = params.url.protocol === "https:";
+  const transport = isHttps ? https : http;
+  const hostname = params.url.hostname.replace(/^\[|\]$/g, "");
+  const signal = AbortSignal.timeout(params.timeoutMs);
+
+  const requestOptions: https.RequestOptions = {
+    method: "POST",
+    headers: {
+      ...params.headers,
+      "Content-Length": String(bodyBuffer.byteLength),
+    },
+    signal,
+    ...(params.resolvedAddresses.length > 0
+      ? {
+          lookup: createPinnedDnsLookup(
+            params.resolvedAddresses
+          ) as unknown as http.RequestOptions["lookup"],
+        }
+      : {}),
+    ...(isHttps ? { servername: hostname } : {}),
+  };
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(params.url, requestOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      res.resume();
+      if (status >= 300 && status < 400) {
+        reject(new Error("Webhook 目标返回重定向响应，已按安全策略拦截"));
+        return;
+      }
+      resolve({ status });
+    });
+
+    req.on("error", (err) => {
+      reject(err);
+    });
+
+    req.end(bodyBuffer);
+  });
 }
 
 /**
@@ -163,14 +284,13 @@ export async function deliverWebhookById(
   const { delivery, endpoint } = row;
   const startTime = performance.now();
   const nextAttemptCount = delivery.attemptCount + 1;
-  const fetchImpl = options?.fetchFn ?? fetch;
 
   let httpStatus: number | null = null;
   let errorMessage = "";
   let succeeded = false;
 
   try {
-    await assertSafeWebhookUrl(endpoint.url, {
+    const safeTarget = await assertSafeWebhookUrl(endpoint.url, {
       allowPrivate: options?.allowPrivate,
       lookup: options?.lookup,
     });
@@ -182,30 +302,42 @@ export async function deliverWebhookById(
       plaintextSecret,
       timestampSec
     );
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "User-Agent": "AccountSystem-Webhook/3.0",
+      "X-Webhook-Id": delivery.id,
+      "X-Webhook-Event": delivery.eventType,
+      "X-Webhook-Timestamp": String(timestampSec),
+      "X-Webhook-Signature": signatureHeader,
+    };
+    const timeoutMs = Math.max(1_000, endpoint.timeoutMs);
 
-    const response = await fetchImpl(endpoint.url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "User-Agent": "AccountSystem-Webhook/3.0",
-        "X-Webhook-Id": delivery.id,
-        "X-Webhook-Event": delivery.eventType,
-        "X-Webhook-Timestamp": String(timestampSec),
-        "X-Webhook-Signature": signatureHeader,
-      },
-      body: delivery.payload,
-      redirect: "error",
-      signal: AbortSignal.timeout(Math.max(1_000, endpoint.timeoutMs)),
-    });
+    if (options?.fetchFn) {
+      const response = await options.fetchFn(endpoint.url, {
+        method: "POST",
+        headers,
+        body: delivery.payload,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      httpStatus = response.status;
+      // 主动释放响应流防止 Keep-Alive 连接泄漏
+      await response.body?.cancel().catch(() => {});
+    } else {
+      const response = await postWebhookWithPinnedDns({
+        url: safeTarget.url,
+        resolvedAddresses: safeTarget.resolvedAddresses,
+        headers,
+        body: delivery.payload,
+        timeoutMs,
+      });
+      httpStatus = response.status;
+    }
 
-    httpStatus = response.status;
-    // 主动释放响应流防止 Keep-Alive 连接泄漏
-    await response.body?.cancel().catch(() => {});
-
-    if (response.status >= 200 && response.status < 300) {
+    if (httpStatus >= 200 && httpStatus < 300) {
       succeeded = true;
     } else {
-      errorMessage = `目标端点返回非 2xx 状态码：HTTP ${response.status}`;
+      errorMessage = `目标端点返回非 2xx 状态码：HTTP ${httpStatus}`;
     }
   } catch (error) {
     errorMessage =
@@ -329,11 +461,17 @@ export async function dispatchAccountEvent(
   await db.insert(webhookDeliveries).values(deliveryRows);
   const deliveryIds = deliveryRows.map((item) => item.id);
 
+  const effectiveConcurrency = Math.max(
+    1,
+    Math.floor(options?.concurrency ?? DEFAULT_INITIAL_DISPATCH_CONCURRENCY)
+  );
   const executeInitialAttempts = async (): Promise<
     WebhookDeliveryAttemptResult[]
   > => {
-    const settled = await Promise.allSettled(
-      deliveryIds.map((id) => deliverWebhookById(id, options))
+    const settled = await mapWithConcurrency(
+      deliveryIds,
+      effectiveConcurrency,
+      (id) => deliverWebhookById(id, options)
     );
     const attempts: WebhookDeliveryAttemptResult[] = [];
     for (const item of settled) {
@@ -511,19 +649,18 @@ export async function processPendingWebhookDeliveries(
   }
 
   const results: WebhookDeliveryAttemptResult[] = [];
-  for (let i = 0; i < dueIds.length; i += WORKER_DELIVERY_CONCURRENCY) {
-    const batch = dueIds.slice(i, i + WORKER_DELIVERY_CONCURRENCY);
-    const settled = await Promise.allSettled(
-      batch.map((id) => deliverWebhookById(id, options))
-    );
-    for (const item of settled) {
-      if (item.status === "fulfilled" && item.value) {
-        results.push(item.value);
-      } else if (item.status === "rejected") {
-        logger.warn("webhooks/dispatcher", "队列重试单条投递异常", {
-          error: item.reason,
-        });
-      }
+  const settled = await mapWithConcurrency(
+    dueIds,
+    WORKER_DELIVERY_CONCURRENCY,
+    (id) => deliverWebhookById(id, options)
+  );
+  for (const item of settled) {
+    if (item.status === "fulfilled" && item.value) {
+      results.push(item.value);
+    } else if (item.status === "rejected") {
+      logger.warn("webhooks/dispatcher", "队列重试单条投递异常", {
+        error: item.reason,
+      });
     }
   }
 
