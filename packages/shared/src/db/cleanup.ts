@@ -10,6 +10,7 @@ import {
   adminSessions,
   securityAuditLogs,
   userSessions,
+  webhookDeliveries,
 } from "./schema";
 
 /** 单批最大删除行数上限，避免 50 万级大表长事务锁表与 WAL 抖动 */
@@ -22,6 +23,8 @@ export interface CleanupOptions {
   auditLogRetentionDays?: number;
   /** 管理员操作审计日志保留天数（默认取环境变量 ADMIN_AUDIT_LOG_RETENTION_DAYS=365） */
   adminAuditLogRetentionDays?: number;
+  /** 终态 Webhook 投递记录保留天数（默认取环境变量 WEBHOOK_DELIVERY_RETENTION_DAYS=30） */
+  webhookDeliveryRetentionDays?: number;
   /** 单批删除最大条数（1~1000，默认 1000） */
   batchSize?: number;
   /** 单张表最大清理批次数上限（未传则不限制；HTTP 手动触发建议显式指定上限以防超时） */
@@ -36,15 +39,18 @@ export interface CleanupResult {
   deletedAuditLogs: number;
   deletedAdminSessions: number;
   deletedAdminAuditLogs: number;
+  deletedWebhookDeliveries: number;
   sessionBatches: number;
   auditLogBatches: number;
   adminSessionBatches: number;
   adminAuditLogBatches: number;
+  webhookDeliveryBatches: number;
   /** 本次执行是否命中 maxBatches 上限且仍有待清理残留 */
   truncated: boolean;
   sessionCutoff: string;
   auditCutoff: string;
   adminAuditCutoff: string;
+  webhookDeliveryCutoff: string;
 }
 
 interface BatchDeleteStats {
@@ -150,6 +156,13 @@ export async function cleanupExpiredRecords(
       options.adminAuditLogRetentionDays ?? env.ADMIN_AUDIT_LOG_RETENTION_DAYS
     )
   );
+  const webhookDeliveryRetentionDays = Math.max(
+    1,
+    Math.floor(
+      options.webhookDeliveryRetentionDays ??
+        env.WEBHOOK_DELIVERY_RETENTION_DAYS
+    )
+  );
   const batchSize = Math.min(
     MAX_CLEANUP_BATCH_SIZE,
     Math.max(1, Math.floor(options.batchSize ?? MAX_CLEANUP_BATCH_SIZE))
@@ -168,6 +181,9 @@ export async function cleanupExpiredRecords(
   );
   const adminAuditCutoff = new Date(
     now.getTime() - adminAuditLogRetentionDays * 86_400_000
+  );
+  const webhookDeliveryCutoff = new Date(
+    now.getTime() - webhookDeliveryRetentionDays * 86_400_000
   );
 
   // 1. 清理门户过期/已吊销旧会话（先命中 user_sessions_expires_at_idx，再命中 user_sessions_active_global_idx）
@@ -280,24 +296,54 @@ export async function cleanupExpiredRecords(
     maxBatches
   );
 
+  // 5. 清理超期终态 Webhook 投递日志（仅清理 delivered / dead_letter，保留 pending / retrying 待重试队列）
+  const webhookDeliveryStats = await deleteIdsInBatches(
+    async (limit) => {
+      const rows = await db
+        .select({ id: webhookDeliveries.id })
+        .from(webhookDeliveries)
+        .where(
+          and(
+            inArray(webhookDeliveries.status, ["delivered", "dead_letter"]),
+            lt(webhookDeliveries.createdAt, webhookDeliveryCutoff)
+          )
+        )
+        .limit(limit);
+      return rows.map((row) => row.id);
+    },
+    async (ids) => {
+      const deleted = await db
+        .delete(webhookDeliveries)
+        .where(inArray(webhookDeliveries.id, ids))
+        .returning({ id: webhookDeliveries.id });
+      return deleted.length;
+    },
+    batchSize,
+    maxBatches
+  );
+
   return {
     mode: getDbMode(),
     deletedSessions: userSessionStats.deleted,
     deletedAuditLogs: userAuditStats.deleted,
     deletedAdminSessions: adminSessionStats.deleted,
     deletedAdminAuditLogs: adminAuditStats.deleted,
+    deletedWebhookDeliveries: webhookDeliveryStats.deleted,
     sessionBatches: userSessionStats.batches,
     auditLogBatches: userAuditStats.batches,
     adminSessionBatches: adminSessionStats.batches,
     adminAuditLogBatches: adminAuditStats.batches,
+    webhookDeliveryBatches: webhookDeliveryStats.batches,
     truncated:
       userSessionStats.reachedLimit ||
       userAuditStats.reachedLimit ||
       adminSessionStats.reachedLimit ||
-      adminAuditStats.reachedLimit,
+      adminAuditStats.reachedLimit ||
+      webhookDeliveryStats.reachedLimit,
     sessionCutoff: sessionCutoff.toISOString(),
     auditCutoff: auditCutoff.toISOString(),
     adminAuditCutoff: adminAuditCutoff.toISOString(),
+    webhookDeliveryCutoff: webhookDeliveryCutoff.toISOString(),
   };
 }
 

@@ -61,6 +61,22 @@ export function localizeValidationMessage(
   if (rawMessage.includes("头像")) return v.avatarUrlInvalid;
   if (rawMessage.includes("备注")) return v.reasonTooLong;
   if (rawMessage.includes("角色")) return v.roleRequired;
+  if (rawMessage.includes("端点名称")) {
+    return rawMessage.includes("超过")
+      ? v.webhookNameTooLong
+      : v.webhookNameRequired;
+  }
+  if (rawMessage.includes("Webhook 目标地址")) {
+    if (rawMessage.includes("超过")) return v.webhookUrlTooLong;
+    if (rawMessage.includes("合法")) return v.webhookUrlInvalid;
+    return v.webhookUrlRequired;
+  }
+  if (rawMessage.includes("Webhook 事件") || rawMessage.includes("订阅")) {
+    return v.webhookEventsRequired;
+  }
+  if (rawMessage.includes("端点说明")) return v.webhookDescriptionTooLong;
+  if (rawMessage.includes("超时时间")) return v.webhookTimeoutRange;
+  if (rawMessage.includes("最大重试次数")) return v.webhookRetriesRange;
 
   return rawMessage;
 }

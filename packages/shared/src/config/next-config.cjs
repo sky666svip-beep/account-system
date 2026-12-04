@@ -7,6 +7,7 @@ const { config: loadEnv } = require("dotenv");
 const DEFAULT_SERVER_EXTERNAL_PACKAGES = [
   "@node-rs/argon2",
   "@electric-sql/pglite",
+  "prom-client",
 ];
 
 /**

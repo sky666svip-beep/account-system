@@ -22,6 +22,8 @@ import {
   securityAuditLogs,
   userSessions,
   users,
+  webhookDeliveries,
+  webhookEndpoints,
 } from "../src/db/schema";
 import { seedInitialAdmin } from "../src/db/seed";
 
@@ -48,14 +50,22 @@ afterAll(async () => {
 });
 
 describe("@account-system/shared 数据库迁移、存量基线容错与两阶段分批清理", () => {
-  it("全新库应幂等执行全部 0000~0003 版本化迁移", async () => {
+  it("全新库应幂等执行全部 0000~0005 版本化迁移（含 9 张核心表与 PGlite 优雅跳过 pg_trgm）", async () => {
     expect(findWorkspaceRoot().replace(/\\/g, "/")).toMatch(/account-system$/i);
 
     const first = await runDatabaseMigrations();
     expect(first.mode).toBe("pglite");
-    expect(first.totalMigrations).toBeGreaterThanOrEqual(4);
+    expect(first.totalMigrations).toBeGreaterThanOrEqual(6);
     expect(first.appliedCount).toBe(first.totalMigrations);
     expect(first.baselinedCount).toBe(0);
+
+    // 校验 9 张核心业务表已全部建表落盘
+    const tablesCheck = await db.execute(
+      sql.raw(
+        `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users', 'user_sessions', 'security_audit_logs', 'admin_users', 'admin_sessions', 'admin_audit_logs', 'user_identities', 'webhook_endpoints', 'webhook_deliveries');`
+      )
+    );
+    expect(extractCount(tablesCheck)).toBe(9);
 
     // 再次执行必须严格幂等
     const second = await runDatabaseMigrations();
@@ -65,12 +75,12 @@ describe("@account-system/shared 数据库迁移、存量基线容错与两阶�
     await expect(checkDbHealth()).resolves.toBe(true);
   });
 
-  it("6 表存量 db:push 库（无迁移历史）应自动基线对齐并容忍 42P07/42710", async () => {
-    // 先模拟已通过 db:push 建好全部 6 张业务表与 19 条索引，但尚无 drizzle.__drizzle_migrations 记录
+  it("9 表存量 db:push 库（无迁移历史）应自动基线对齐并容忍 42P07/42710 与 pg_trgm 跳过", async () => {
+    // 先模拟已通过 db:push 建好全部 9 张业务表与 25 条索引，但尚无 drizzle.__drizzle_migrations 记录
     await ensureAllTablesExist();
 
     const baselined = await runDatabaseMigrations();
-    expect(baselined.totalMigrations).toBeGreaterThanOrEqual(4);
+    expect(baselined.totalMigrations).toBeGreaterThanOrEqual(6);
     expect(baselined.appliedCount).toBe(0);
     expect(baselined.baselinedCount).toBe(baselined.totalMigrations);
 
@@ -278,11 +288,68 @@ describe("@account-system/shared 数据库迁移、存量基线容错与两阶�
       createdAt: new Date(now.getTime() - 400 * dayMs),
     });
 
+    // 写入 1 个 Webhook 端点及 3 条投递记录（1 超期 delivered、1 超期 dead_letter、1 超期 retrying 不应被误删）
+    const endpointId = uuidv7();
+    const activeRetryingDeliveryId = uuidv7();
+    await db.insert(webhookEndpoints).values({
+      id: endpointId,
+      name: "清理验证端点",
+      url: "https://hooks.example.com/cleanup",
+      secretEncrypted: "v1:placeholder.placeholder.placeholder",
+      secretPrefix: "whsec_cleanup1",
+      events: JSON.stringify(["*"]),
+      status: "active",
+      description: "",
+      timeoutMs: 5000,
+      maxRetries: 5,
+      createdBy: seededAdmin.id,
+    });
+    await db.insert(webhookDeliveries).values([
+      {
+        id: uuidv7(),
+        endpointId,
+        eventId: uuidv7(),
+        eventType: "user.registered",
+        payload: "{}",
+        status: "delivered",
+        attemptCount: 1,
+        maxAttempts: 6,
+        createdAt: new Date(now.getTime() - 40 * dayMs),
+        updatedAt: new Date(now.getTime() - 40 * dayMs),
+      },
+      {
+        id: uuidv7(),
+        endpointId,
+        eventId: uuidv7(),
+        eventType: "user.disabled",
+        payload: "{}",
+        status: "dead_letter",
+        attemptCount: 6,
+        maxAttempts: 6,
+        createdAt: new Date(now.getTime() - 35 * dayMs),
+        updatedAt: new Date(now.getTime() - 35 * dayMs),
+      },
+      {
+        id: activeRetryingDeliveryId,
+        endpointId,
+        eventId: uuidv7(),
+        eventType: "user.enabled",
+        payload: "{}",
+        status: "retrying",
+        attemptCount: 2,
+        maxAttempts: 6,
+        nextAttemptAt: new Date(now.getTime() + 60_000),
+        createdAt: new Date(now.getTime() - 40 * dayMs),
+        updatedAt: new Date(now.getTime() - 40 * dayMs),
+      },
+    ]);
+
     // 第 1 次受限批次清理（batchSize=2, maxBatches=1）：门户会话应被截断且 truncated=true
     const partial = await cleanupExpiredRecords({
       sessionRetentionDays: 30,
       auditLogRetentionDays: 180,
       adminAuditLogRetentionDays: 365,
+      webhookDeliveryRetentionDays: 30,
       batchSize: 2,
       maxBatches: 1,
       now,
@@ -292,17 +359,29 @@ describe("@account-system/shared 数据库迁移、存量基线容错与两阶�
     expect(partial.truncated).toBe(true);
     expect(partial.deletedAuditLogs).toBe(1);
     expect(partial.deletedAdminAuditLogs).toBe(1);
+    expect(partial.deletedWebhookDeliveries).toBe(2);
+    expect(partial.webhookDeliveryBatches).toBe(1);
 
     // 第 2 次不限批次彻底清完剩余 expiresAt 与 revokedAt 两阶段记录
     const finalPass = await cleanupExpiredRecords({
       sessionRetentionDays: 30,
       auditLogRetentionDays: 180,
       adminAuditLogRetentionDays: 365,
+      webhookDeliveryRetentionDays: 30,
       batchSize: 2,
       now,
     });
     expect(finalPass.deletedSessions).toBe(3);
+    expect(finalPass.deletedWebhookDeliveries).toBe(0);
     expect(finalPass.truncated).toBe(false);
+
+    const remainingDeliveries = await db
+      .select({ id: webhookDeliveries.id })
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.endpointId, endpointId));
+    expect(remainingDeliveries.map((r) => r.id)).toEqual([
+      activeRetryingDeliveryId,
+    ]);
 
     // 校验两张会话表仅剩各自的活跃会话
     const remainingUserSessions = await db

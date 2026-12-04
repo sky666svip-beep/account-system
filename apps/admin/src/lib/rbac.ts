@@ -43,6 +43,11 @@ export function canManageUsers(role: AdminRole | undefined | null): boolean {
   return hasAdminPermission(role, "users:write");
 }
 
+/** 是否具备 Webhook 端点配置与测试/重投写权限（单源复用共享 RBAC 能力表） */
+export function canManageWebhooks(role: AdminRole | undefined | null): boolean {
+  return hasAdminPermission(role, "webhooks:write");
+}
+
 /** 是否具备管理员账号全生命周期治理权限（单源复用共享 RBAC 能力表） */
 export function canManageAdmins(role: AdminRole | undefined | null): boolean {
   return hasAdminPermission(role, "admins:write");

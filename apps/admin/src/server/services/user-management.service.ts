@@ -10,17 +10,24 @@ import {
 } from "@account-system/shared/db";
 import { logger } from "@account-system/shared/http";
 import type {
+  AdminBatchOperationFailure,
+  AdminBatchRevokeSessionsResult,
+  AdminBatchUserStatusResult,
   AdminUserDetail,
   AdminUserListItem,
   AdminUserListResult,
+  WebhookEventType,
 } from "@account-system/shared/types";
 import type {
+  AdminBatchRevokeSessionsInput,
+  AdminBatchUserStatusInput,
   AdminCreateUserInput,
   AdminResetUserPasswordInput,
   AdminUpdateUserProfileInput,
   AdminUpdateUserStatusInput,
   AdminUserListQueryInput,
 } from "@account-system/shared/validations";
+import { dispatchAccountEvent } from "@account-system/shared/webhooks";
 import { adminAuditRepository } from "@/server/repositories/admin-audit.repository";
 import {
   invalidatePortalProfileCache,
@@ -38,15 +45,24 @@ import { invalidateAdminStatsCache } from "@/server/services/overview-system.ser
 /** 事务提交后统一执行跨端缓存失效与门户黑名单写入（容错非阻断，单点异常记结构化告警） */
 async function flushPortalGovernanceCacheEffects(params: {
   userId?: string;
+  userIds?: readonly string[];
   revokedSessions?: readonly RevokedPortalSessionMeta[];
   invalidateStats?: boolean;
 }): Promise<void> {
   const tasks: Array<{ label: string; promise: Promise<unknown> }> = [];
+  const targetUserIds = new Set<string>();
 
   if (params.userId) {
+    targetUserIds.add(params.userId);
+  }
+  for (const id of params.userIds ?? []) {
+    targetUserIds.add(id);
+  }
+
+  for (const id of targetUserIds) {
     tasks.push({
-      label: `portal-profile-cache:${params.userId}`,
-      promise: invalidatePortalProfileCache(params.userId),
+      label: `portal-profile-cache:${id}`,
+      promise: invalidatePortalProfileCache(id),
     });
   }
 
@@ -85,6 +101,25 @@ async function flushPortalGovernanceCacheEffects(params: {
         }
       );
     }
+  }
+}
+
+/** 容错非阻断分发账户生命周期 Webhook 事件（异常绝不阻断主管理流程） */
+async function dispatchAccountEventSafe(
+  eventType: WebhookEventType,
+  data: Record<string, unknown>
+): Promise<void> {
+  try {
+    await dispatchAccountEvent(eventType, data);
+  } catch (error) {
+    logger.warn(
+      "user-management.service",
+      "分发 Webhook 账户事件失败（已降级忽略）",
+      {
+        eventType,
+        error,
+      }
+    );
   }
 }
 
@@ -150,6 +185,15 @@ export async function createPortalUserByAdmin(params: {
     detail: `后台代建用户 ${created.email}（初始状态：${created.status}）`,
   });
 
+  await dispatchAccountEventSafe("user.created", {
+    userId: created.id,
+    email: created.email,
+    displayName: created.displayName,
+    status: created.status,
+    operatorAdminId: params.operator.id,
+    operatorAdminEmail: params.operator.email,
+  });
+
   return created;
 }
 
@@ -196,6 +240,15 @@ export async function updatePortalUserProfileByAdmin(params: {
       `更新用户 ${updated.email} 基本资料（显示名：${updated.displayName}，时区：${updated.timezone}）`,
       params.input.reason
     ),
+  });
+
+  await dispatchAccountEventSafe("user.profile_updated", {
+    userId: updated.id,
+    email: updated.email,
+    displayName: updated.displayName,
+    timezone: updated.timezone,
+    operatorAdminId: params.operator.id,
+    operatorAdminEmail: params.operator.email,
   });
 
   return { user: updated };
@@ -308,6 +361,20 @@ export async function updatePortalUserStatusByAdmin(params: {
     ]);
   }
 
+  await dispatchAccountEventSafe(
+    params.input.status === "disabled" ? "user.disabled" : "user.enabled",
+    {
+      userId: updated.id,
+      email: updated.email,
+      displayName: updated.displayName,
+      status: updated.status,
+      sessionVersion: updated.sessionVersion,
+      revokedSessionsCount,
+      operatorAdminId: params.operator.id,
+      operatorAdminEmail: params.operator.email,
+    }
+  );
+
   return {
     user: updated,
     revokedSessionsCount,
@@ -385,6 +452,15 @@ export async function resetPortalUserPasswordByAdmin(params: {
       ),
     }),
   ]);
+
+  await dispatchAccountEventSafe("user.password_reset", {
+    userId: updated.id,
+    email: updated.email,
+    sessionVersion: updated.sessionVersion,
+    revokedSessionsCount: revokedSessions.length,
+    operatorAdminId: params.operator.id,
+    operatorAdminEmail: params.operator.email,
+  });
 
   return {
     reset: true,
@@ -529,9 +605,315 @@ export async function revokeAllPortalUserSessionsByAdmin(params: {
     }),
   ]);
 
+  await dispatchAccountEventSafe("user.sessions_revoked", {
+    userId: updated.id,
+    email: updated.email,
+    sessionVersion: updated.sessionVersion,
+    revokedCount: revokedSessions.length,
+    operatorAdminId: params.operator.id,
+    operatorAdminEmail: params.operator.email,
+  });
+
   return {
     revokedCount: revokedSessions.length,
     sessionVersion: updated.sessionVersion,
     message: `已强制下线全部 ${revokedSessions.length} 条活跃会话，并升级会话版本至 v${updated.sessionVersion}`,
+  };
+}
+
+/**
+ * 后台批量启用/禁用门户用户（单事务收口主表与会话吊销 + 提交后并发清缓存/写黑名单 + 双侧审计 + 非阻断 Webhook）
+ */
+export async function batchUpdatePortalUsersStatusByAdmin(params: {
+  operator: AuthenticatedAdmin;
+  input: AdminBatchUserStatusInput;
+  context?: AdminClientContext;
+}): Promise<AdminBatchUserStatusResult> {
+  await ensureDatabaseReady();
+
+  const targetIds = params.input.userIds;
+  const targetStatus = params.input.status;
+
+  const { updatedUsers, skippedCount, failures, revokedSessions } =
+    await db.transaction(async (tx) => {
+      const existingUsers =
+        await portalGovernanceRepository.findPortalUsersByIds(targetIds, tx);
+      const existingMap = new Map(existingUsers.map((user) => [user.id, user]));
+
+      const missingFailures: AdminBatchOperationFailure[] = [];
+      const toUpdateIds: string[] = [];
+      let skipped = 0;
+
+      for (const userId of targetIds) {
+        const user = existingMap.get(userId);
+        if (!user) {
+          missingFailures.push({
+            userId,
+            code: "USER_NOT_FOUND",
+            message: "未找到该门户用户",
+          });
+          continue;
+        }
+        if (user.status === targetStatus) {
+          skipped += 1;
+          continue;
+        }
+        toUpdateIds.push(userId);
+      }
+
+      if (toUpdateIds.length === 0) {
+        return {
+          updatedUsers: [] as PortalUserWithVersion[],
+          skippedCount: skipped,
+          failures: missingFailures,
+          revokedSessions: [] as Array<
+            RevokedPortalSessionMeta & { userId: string }
+          >,
+        };
+      }
+
+      const updated =
+        await portalGovernanceRepository.batchUpdatePortalUsersStatus(
+          toUpdateIds,
+          targetStatus,
+          tx
+        );
+
+      const revoked =
+        targetStatus === "disabled"
+          ? await portalGovernanceRepository.batchRevokeAllPortalUsersSessions(
+              toUpdateIds,
+              tx
+            )
+          : [];
+
+      return {
+        updatedUsers: updated,
+        skippedCount: skipped,
+        failures: missingFailures,
+        revokedSessions: revoked,
+      };
+    });
+
+  if (updatedUsers.length > 0) {
+    await flushPortalGovernanceCacheEffects({
+      userIds: updatedUsers.map((user) => user.id),
+      revokedSessions,
+      invalidateStats: true,
+    });
+  }
+
+  const revokedCountByUser = new Map<string, number>();
+  for (const session of revokedSessions) {
+    revokedCountByUser.set(
+      session.userId,
+      (revokedCountByUser.get(session.userId) ?? 0) + 1
+    );
+  }
+
+  const actionVerb = targetStatus === "disabled" ? "批量禁用" : "批量启用";
+  await Promise.all([
+    adminAuditRepository.recordAuditLog({
+      adminId: params.operator.id,
+      action: "users_batch_status_updated",
+      targetType: "user",
+      targetId: updatedUsers.length === 1 ? updatedUsers[0].id : "batch",
+      status: "success",
+      ipAddress: params.context?.ip,
+      userAgent: params.context?.userAgent,
+      detail: appendReason(
+        `${actionVerb}门户用户：请求 ${targetIds.length} 人，更新 ${updatedUsers.length} 人，跳过 ${skippedCount} 人，失败 ${failures.length} 人，吊销会话 ${revokedSessions.length} 条`,
+        params.input.reason
+      ),
+    }),
+    portalGovernanceRepository.recordPortalSecurityAuditLogsBatch(
+      updatedUsers.map((user) => {
+        const userRevoked = revokedCountByUser.get(user.id) ?? 0;
+        return {
+          userId: user.id,
+          eventType:
+            targetStatus === "disabled"
+              ? "other_sessions_revoked"
+              : "profile_updated",
+          status: "success" as const,
+          ipAddress: params.context?.ip,
+          userAgent: params.context?.userAgent,
+          detail:
+            targetStatus === "disabled"
+              ? appendReason(
+                  `管理员 ${params.operator.email} 批量停用账户，会话版本升级至 v${user.sessionVersion} 并强制下线 ${userRevoked} 条活跃会话`,
+                  params.input.reason
+                )
+              : appendReason(
+                  `管理员 ${params.operator.email} 批量恢复启用该账户`,
+                  params.input.reason
+                ),
+        };
+      })
+    ),
+  ]);
+
+  if (updatedUsers.length > 0) {
+    const webhookEvent: WebhookEventType =
+      targetStatus === "disabled" ? "user.disabled" : "user.enabled";
+    await Promise.allSettled(
+      updatedUsers.map((user) =>
+        dispatchAccountEventSafe(webhookEvent, {
+          userId: user.id,
+          email: user.email,
+          displayName: user.displayName,
+          status: user.status,
+          sessionVersion: user.sessionVersion,
+          revokedSessionsCount: revokedCountByUser.get(user.id) ?? 0,
+          operatorAdminId: params.operator.id,
+          operatorAdminEmail: params.operator.email,
+          batch: true,
+        })
+      )
+    );
+  }
+
+  return {
+    requestedCount: targetIds.length,
+    updatedCount: updatedUsers.length,
+    skippedCount,
+    status: targetStatus,
+    failures,
+    message: `${actionVerb}完成：成功更新 ${updatedUsers.length} 人，跳过 ${skippedCount} 人，失败 ${failures.length} 人`,
+  };
+}
+
+/**
+ * 后台批量强制下线门户用户全端会话（单事务批量升版并吊销会话 + 提交后并发清缓存/写黑名单 + 双侧审计 + 非阻断 Webhook）
+ */
+export async function batchRevokePortalUsersSessionsByAdmin(params: {
+  operator: AuthenticatedAdmin;
+  input: AdminBatchRevokeSessionsInput;
+  context?: AdminClientContext;
+}): Promise<AdminBatchRevokeSessionsResult> {
+  await ensureDatabaseReady();
+
+  const targetIds = params.input.userIds;
+
+  const { updatedUsers, failures, revokedSessions } = await db.transaction(
+    async (tx) => {
+      const existingUsers =
+        await portalGovernanceRepository.findPortalUsersByIds(targetIds, tx);
+      const existingSet = new Set(existingUsers.map((user) => user.id));
+
+      const missingFailures: AdminBatchOperationFailure[] = [];
+      const affectedIds: string[] = [];
+
+      for (const userId of targetIds) {
+        if (!existingSet.has(userId)) {
+          missingFailures.push({
+            userId,
+            code: "USER_NOT_FOUND",
+            message: "未找到该门户用户",
+          });
+          continue;
+        }
+        affectedIds.push(userId);
+      }
+
+      if (affectedIds.length === 0) {
+        return {
+          updatedUsers: [] as PortalUserWithVersion[],
+          failures: missingFailures,
+          revokedSessions: [] as Array<
+            RevokedPortalSessionMeta & { userId: string }
+          >,
+        };
+      }
+
+      const updated =
+        await portalGovernanceRepository.batchBumpPortalUsersSessionVersion(
+          affectedIds,
+          tx
+        );
+      const revoked =
+        await portalGovernanceRepository.batchRevokeAllPortalUsersSessions(
+          affectedIds,
+          tx
+        );
+
+      return {
+        updatedUsers: updated,
+        failures: missingFailures,
+        revokedSessions: revoked,
+      };
+    }
+  );
+
+  if (updatedUsers.length > 0) {
+    await flushPortalGovernanceCacheEffects({
+      userIds: updatedUsers.map((user) => user.id),
+      revokedSessions,
+      invalidateStats: true,
+    });
+  }
+
+  const revokedCountByUser = new Map<string, number>();
+  for (const session of revokedSessions) {
+    revokedCountByUser.set(
+      session.userId,
+      (revokedCountByUser.get(session.userId) ?? 0) + 1
+    );
+  }
+
+  await Promise.all([
+    adminAuditRepository.recordAuditLog({
+      adminId: params.operator.id,
+      action: "users_batch_sessions_revoked",
+      targetType: "user",
+      targetId: updatedUsers.length === 1 ? updatedUsers[0].id : "batch",
+      status: "success",
+      ipAddress: params.context?.ip,
+      userAgent: params.context?.userAgent,
+      detail: appendReason(
+        `批量强制下线用户全端会话：请求 ${targetIds.length} 人，影响 ${updatedUsers.length} 人，吊销活跃会话 ${revokedSessions.length} 条，失败 ${failures.length} 人`,
+        params.input.reason
+      ),
+    }),
+    portalGovernanceRepository.recordPortalSecurityAuditLogsBatch(
+      updatedUsers.map((user) => {
+        const userRevoked = revokedCountByUser.get(user.id) ?? 0;
+        return {
+          userId: user.id,
+          eventType: "other_sessions_revoked" as const,
+          status: "success" as const,
+          ipAddress: params.context?.ip,
+          userAgent: params.context?.userAgent,
+          detail: appendReason(
+            `管理员 ${params.operator.email} 批量强制下线全端会话（吊销 ${userRevoked} 条），会话版本升级至 v${user.sessionVersion}`,
+            params.input.reason
+          ),
+        };
+      })
+    ),
+  ]);
+
+  if (updatedUsers.length > 0) {
+    await Promise.allSettled(
+      updatedUsers.map((user) =>
+        dispatchAccountEventSafe("user.sessions_revoked", {
+          userId: user.id,
+          email: user.email,
+          sessionVersion: user.sessionVersion,
+          revokedCount: revokedCountByUser.get(user.id) ?? 0,
+          operatorAdminId: params.operator.id,
+          operatorAdminEmail: params.operator.email,
+          batch: true,
+        })
+      )
+    );
+  }
+
+  return {
+    requestedCount: targetIds.length,
+    affectedUserCount: updatedUsers.length,
+    revokedSessionCount: revokedSessions.length,
+    failures,
+    message: `批量强制下线完成：已影响 ${updatedUsers.length} 名用户，共吊销 ${revokedSessions.length} 条活跃会话`,
   };
 }

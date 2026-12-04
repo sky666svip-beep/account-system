@@ -212,10 +212,15 @@ export const userRepository = {
     return row ?? null;
   },
 
-  /** 安全操作专用：按主键直查完整记录（含 passwordHash 与绑定邮箱，供改密双重校验使用） */
-  async findByIdForAuth(userId: string): Promise<UserRecord | null> {
-    await ensureDatabaseReady();
-    const [row] = await db
+  /** 安全操作专用：按主键直查完整记录（含 passwordHash 与绑定邮箱，供改密双重校验与防自锁使用） */
+  async findByIdForAuth(
+    userId: string,
+    executor: PortalDbExecutor = db
+  ): Promise<UserRecord | null> {
+    if (executor === db) {
+      await ensureDatabaseReady();
+    }
+    const [row] = await executor
       .select()
       .from(users)
       .where(eq(users.id, userId))
@@ -229,6 +234,7 @@ export const userRepository = {
       email: string;
       passwordHash: string;
       displayName: string;
+      avatarUrl?: string | null;
       timezone?: string;
     },
     executor: PortalDbExecutor = db
@@ -245,7 +251,7 @@ export const userRepository = {
         email: params.email.trim().toLowerCase(),
         passwordHash: params.passwordHash,
         displayName: params.displayName.trim(),
-        avatarUrl: null,
+        avatarUrl: params.avatarUrl?.trim() ? params.avatarUrl.trim() : null,
         bio: "",
         timezone: params.timezone ?? "Asia/Shanghai",
         status: "active",

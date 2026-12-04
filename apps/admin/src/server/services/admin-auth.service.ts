@@ -12,6 +12,7 @@ import {
 } from "@account-system/shared/cache";
 import { db, ensureDatabaseReady } from "@account-system/shared/db";
 import { logger } from "@account-system/shared/http";
+import { recordAuthEventMetric } from "@account-system/shared/observability";
 import type {
   AdminProfile,
   AdminSessionItem,
@@ -126,6 +127,7 @@ export async function loginAdmin(params: {
   const admin = await adminUserRepository.findByEmailForAuth(normalizedEmail);
   if (!admin) {
     await verifyDummyPassword(params.password);
+    recordAuthEventMetric("admin_login", "failure");
     throw new AdminServiceError(401, "INVALID_CREDENTIALS", "邮箱或密码错误");
   }
 
@@ -134,6 +136,7 @@ export async function loginAdmin(params: {
     params.password
   );
   if (!isPasswordValid) {
+    recordAuthEventMetric("admin_login", "failure");
     await adminAuditRepository.recordAuditLog({
       adminId: admin.id,
       action: "admin_login_failed",
@@ -148,6 +151,7 @@ export async function loginAdmin(params: {
   }
 
   if (admin.status !== "active") {
+    recordAuthEventMetric("admin_login", "failure");
     await adminAuditRepository.recordAuditLog({
       adminId: admin.id,
       action: "admin_login_failed",
@@ -201,6 +205,8 @@ export async function loginAdmin(params: {
     userAgent: params.userAgent,
     detail: `以角色 ${updatedProfile.role} 登录管理后台`,
   });
+
+  recordAuthEventMetric("admin_login", "success");
 
   return {
     admin: updatedProfile,
@@ -445,6 +451,8 @@ export async function changeOwnAdminPassword(params: {
     userAgent: params.context?.userAgent,
     detail: `自主修改登录密码，会话版本升级至 v${updated.sessionVersion} 并强制下线其他后台设备`,
   });
+
+  recordAuthEventMetric("admin_password_change", "success");
 
   return {
     changed: true,

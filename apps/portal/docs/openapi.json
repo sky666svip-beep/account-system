@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Account Portal API",
-    "version": "2.0.0",
-    "description": "面向 50 万级用户规模与多项目可复用的现代 SaaS 账户基础设施 API 契约（含认证闭环、资料管理、多端活跃会话、安全审计日志与健康探针）。所有 API 响应统一携带 X-Request-Id 与 Cache-Control: no-store；写接口执行完整 scheme+host+port CSRF Origin 白名单校验（无 Origin 时拦截 Sec-Fetch-Site: cross-site），单次 JSON 载荷上限 16KB，全链路限流采用双窗口加权滑动窗口算法。"
+    "version": "3.0.0",
+    "description": "面向 50 万级用户规模与多项目可复用的现代 SaaS 账户基础设施 API 契约（含账密认证闭环、按需 OAuth 2.0 / OIDC 登录与外部身份管理、资料管理、多端活跃会话、Keyset 游标分页安全审计日志、Webhook 账户事件分发、K8s 探针与 Prometheus 指标暴露）。所有 API 响应统一携带 X-Request-Id 与 Cache-Control: no-store；写接口执行完整 scheme+host+port CSRF Origin 白名单校验（无 Origin 时拦截 Sec-Fetch-Site: cross-site），单次 JSON 载荷上限 16KB，全链路限流采用双窗口加权滑动窗口算法。"
   },
   "servers": [
     {
@@ -12,10 +12,11 @@
     }
   ],
   "tags": [
-    { "name": "Health", "description": "容器健康探针与依赖延迟可观测性" },
+    { "name": "Health", "description": "K8s 存活/就绪探针、健康检查与 Prometheus 监控指标" },
     { "name": "Auth", "description": "公开认证闭环（发码、注册、登录、登出、找回密码）" },
-    { "name": "Account", "description": "个人资料管理与安全中心修改密码" },
-    { "name": "Security", "description": "多端活跃会话管理与安全审计日志" }
+    { "name": "OAuth", "description": "按需配置的通用 OAuth 2.0 / OIDC 登录与外部身份绑定管理" },
+    { "name": "Account", "description": "个人资料管理与安全中心修改/设置密码" },
+    { "name": "Security", "description": "多端活跃会话管理与 Keyset 游标分页安全审计日志" }
   ],
   "paths": {
     "/api/health": {
@@ -48,6 +49,84 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/live": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Kubernetes Liveness 存活探针",
+        "description": "零外部依赖 I/O 的轻量进程存活检测，防止数据库或缓存瞬时抖动触发容器误重启。",
+        "responses": {
+          "200": {
+            "description": "进程存活",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/LivenessStatus" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ready": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Kubernetes Readiness 就绪探针",
+        "description": "实时并行检测 PostgreSQL/PGlite 与 Redis/内存缓存连通性，异常时返回 503 通知负载均衡摘除流量。",
+        "responses": {
+          "200": {
+            "description": "服务已就绪",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReadinessStatus" }
+              }
+            }
+          },
+          "503": {
+            "description": "服务尚未就绪或依赖异常",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReadinessStatus" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/metrics": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Prometheus 指标暴露端点",
+        "description": "按需通过 METRICS_BEARER_TOKEN 环境变量启用，校验 Authorization: Bearer 令牌（常量时间比对），返回 Prometheus 文本格式运行时、HTTP 请求、认证事件、限流与 Webhook 投递指标；未配置令牌时默认返回 404。",
+        "security": [{ "metricsBearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Prometheus 文本暴露格式指标",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "text/plain": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/MetricsUnauthorizedError" },
+          "404": { "$ref": "#/components/responses/MetricsDisabledError" }
         }
       }
     },
@@ -90,7 +169,7 @@
       "post": {
         "tags": ["Auth"],
         "summary": "新用户自助注册并自动登录",
-        "description": "受 IP（20 次/60 秒）与邮箱（10 次/300 秒）双维度滑动窗口限流保护；校验邮箱域名策略（默认主流邮箱白名单，可通过 EXTRA_ALLOWED_EMAIL_DOMAINS=\"*\" 放开全域名）、强密码策略（8～64 位含大小写与数字）与 6 位原子一次性验证码，在单事务内创建 UUIDv7 主键用户与首个活跃会话、记录审计日志并下发 HttpOnly 会话 Cookie。",
+        "description": "受 IP（20 次/60 秒）与邮箱（10 次/300 秒）双维度滑动窗口限流保护；校验邮箱域名策略（默认主流邮箱白名单，可通过 EXTRA_ALLOWED_EMAIL_DOMAINS=\"*\" 放开全域名）、强密码策略（8～64 位含大小写与数字）与 6 位原子一次性验证码，在单事务内创建 UUIDv7 主键用户与首个活跃会话、记录审计日志、触发 user.registered Webhook 并下发 HttpOnly 会话 Cookie。",
         "requestBody": {
           "required": true,
           "content": {
@@ -125,7 +204,7 @@
       "post": {
         "tags": ["Auth"],
         "summary": "邮箱密码登录",
-        "description": "包含 IP/邮箱双维度滑动窗口防爆破限流、Argon2id 并发信号量与 Dummy Hash 常量时间防枚举；单事务更新登录态并登记活跃会话，记录审计日志并设置 HttpOnly Cookie。",
+        "description": "包含 IP/邮箱双维度滑动窗口防爆破限流、Argon2id 并发信号量与 Dummy Hash 常量时间防枚举（纯 OAuth 账户哨兵哈希同样走常量时间拒绝）；单事务更新登录态并登记活跃会话，记录审计日志与监控指标并设置 HttpOnly Cookie。",
         "requestBody": {
           "required": true,
           "content": {
@@ -183,7 +262,7 @@
       "post": {
         "tags": ["Auth"],
         "summary": "验证码找回并重置密码",
-        "description": "校验 OTP 与新密码强度后在单事务内原子更新密码哈希、递增 session_version 并吊销全部活跃会话，提交后容错写入黑名单并清除当前 Cookie，强制全端重新登录。",
+        "description": "校验 OTP 与新密码强度后在单事务内原子更新密码哈希、递增 session_version 并吊销全部活跃会话，提交后容错写入黑名单、触发 user.password_reset Webhook 并清除当前 Cookie，强制全端重新登录。",
         "requestBody": {
           "required": true,
           "content": {
@@ -213,6 +292,124 @@
         }
       }
     },
+    "/api/auth/oauth/providers": {
+      "get": {
+        "tags": ["OAuth"],
+        "summary": "获取已启用的第三方 OAuth 2.0 / OIDC 登录提供商",
+        "description": "按环境变量动态返回已配置启用的第三方身份提供商摘要列表（GitHub、Google 或自定义通用 OIDC）；未配置任何提供商时返回空数组 []。",
+        "responses": {
+          "200": {
+            "description": "查询成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OAuthProvidersSuccessResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/oauth/{provider}": {
+      "get": {
+        "tags": ["OAuth"],
+        "summary": "发起第三方 OAuth 2.0 / OIDC 授权跳转",
+        "description": "生成标准 PKCE S256、State 与 Nonce，签发 10 分钟有效期 HMAC 防篡改 HttpOnly State Cookie（SameSite=Lax）并 302 跳转至第三方授权页；mode=link 时强制要求当前已登录。",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "description": "已启用的提供商标识（如 github、google、oidc 或自定义 OAUTH_OIDC_CODE）",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "description": "授权模式：login（默认登录）或 link（已登录账户绑定第三方身份）",
+            "schema": { "type": "string", "enum": ["login", "link"], "default": "login" }
+          },
+          {
+            "name": "next",
+            "in": "query",
+            "required": false,
+            "description": "授权完成后的站内安全回跳路径（严防 Open Redirect）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "已下发短期 State Cookie 并 302 跳转至第三方授权端点",
+            "headers": {
+              "Location": {
+                "description": "携带 PKCE S256 与 state 参数的第三方授权页地址",
+                "schema": { "type": "string", "format": "uri" }
+              },
+              "Set-Cookie": { "$ref": "#/components/headers/OAuthStateSetCookie" },
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" }
+        }
+      }
+    },
+    "/api/auth/oauth/{provider}/callback": {
+      "get": {
+        "tags": ["OAuth"],
+        "summary": "第三方 OAuth 2.0 / OIDC 授权回调",
+        "description": "校验 HMAC 签名 State Cookie、PKCE code_verifier 与 OIDC Nonce 后换取 Token 并拉取外部身份，按防账户劫持安全规则执行登录建会话、已验证邮箱安全合并、纯 OAuth 新建用户或绑定外部身份，并触发对应 Webhook 事件；完成后清除 State Cookie 并 302 跳转回安全净化后的站内路径（失败时安全跳回 /login?oauth_error=... 或 /dashboard/security?oauth_error=...）。",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "description": "提供商标识",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "description": "第三方返回的授权码",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "防 CSRF 状态令牌",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "description": "第三方返回的错误码（如 access_denied）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "完成登录/绑定或错误回跳（必然清除一次性 State Cookie，登录成功时同步签发 HttpOnly 会话 Cookie）",
+            "headers": {
+              "Location": {
+                "description": "净化后的站内目标页或携带 ?oauth_error= 的回跳页",
+                "schema": { "type": "string" }
+              },
+              "Set-Cookie": { "$ref": "#/components/headers/SessionSetCookie" },
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            }
+          }
+        }
+      }
+    },
     "/api/account": {
       "get": {
         "tags": ["Account"],
@@ -238,7 +435,7 @@
       "patch": {
         "tags": ["Account"],
         "summary": "更新当前用户基本资料",
-        "description": "校验并持久化更新基本资料，成功后主动删除资料缓存并写入 profile_updated 审计日志。",
+        "description": "校验并持久化更新基本资料，成功后主动删除资料缓存、写入 profile_updated 审计日志并触发 user.profile_updated Webhook。",
         "security": [{ "cookieAuth": [] }],
         "requestBody": {
           "required": true,
@@ -299,8 +496,8 @@
     "/api/account/change-password": {
       "post": {
         "tags": ["Account"],
-        "summary": "安全中心修改登录密码",
-        "description": "前置 IP（20 次/60 秒）与账户 ID（5 次/300 秒）双维度滑动窗口防爆破限流，执行「当前密码 + 绑定邮箱原子 OTP + 强密码」双重校验；单事务内递增 session_version、吊销旧设备并为当前设备重签 HttpOnly Cookie 保持在线。",
+        "summary": "安全中心修改或首次设置登录密码",
+        "description": "前置 IP（20 次/60 秒）与账户 ID（5 次/300 秒）双维度滑动窗口防爆破限流。已设密账户执行「当前密码 + 绑定邮箱原子 OTP + 强密码」双重校验；纯 OAuth 无密码账户凭邮箱原子 OTP 即可设置初始本地密码。单事务内递增 session_version、吊销旧设备、触发 user.password_changed Webhook 并为当前设备重签 HttpOnly Cookie 保持在线。",
         "security": [{ "cookieAuth": [] }],
         "requestBody": {
           "required": true,
@@ -312,7 +509,7 @@
         },
         "responses": {
           "200": {
-            "description": "修改成功并续签当前设备 Cookie",
+            "description": "修改或设置成功并续签当前设备 Cookie",
             "headers": {
               "Set-Cookie": { "$ref": "#/components/headers/SessionSetCookie" },
               "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
@@ -330,6 +527,65 @@
           "404": { "$ref": "#/components/responses/NotFoundError" },
           "413": { "$ref": "#/components/responses/PayloadTooLargeError" },
           "429": { "$ref": "#/components/responses/RateLimitedError" }
+        }
+      }
+    },
+    "/api/account/identities": {
+      "get": {
+        "tags": ["OAuth"],
+        "summary": "查询当前用户已绑定的外部 OAuth / OIDC 身份",
+        "description": "返回已绑定的第三方账号列表、本地设密状态 hasPassword、防自锁可解绑标记 canUnlink 以及当前站点已启用的可用提供商列表。",
+        "security": [{ "cookieAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "查询成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UserIdentitiesSuccessResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" }
+        }
+      }
+    },
+    "/api/account/identities/{identityId}": {
+      "delete": {
+        "tags": ["OAuth"],
+        "summary": "解绑单条第三方外部身份",
+        "description": "事务内强校验防自锁规则（必须满足 hasPassword || remainingIdentities >= 1，否则返回 400 CANNOT_UNLINK_LAST_AUTH_METHOD）；解绑成功后写审计日志并触发 user.identity_unlinked Webhook。",
+        "security": [{ "cookieAuth": [] }],
+        "parameters": [
+          {
+            "name": "identityId",
+            "in": "path",
+            "required": true,
+            "description": "目标外部身份关联记录 UUID",
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "解绑成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UnlinkIdentitySuccessResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequestError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/CsrfForbiddenError" },
+          "404": { "$ref": "#/components/responses/NotFoundError" }
         }
       }
     },
@@ -360,7 +616,7 @@
       "delete": {
         "tags": ["Security"],
         "summary": "远程下线单台指定设备",
-        "description": "校验会话归属权并禁止下线当前设备（返回 400）；成功后在 PG 标记 revoked_at 并容错写入 Redis JTI 黑名单。",
+        "description": "校验会话归属权并禁止下线当前设备（返回 400）；成功后在 PG 标记 revoked_at、容错写入 Redis JTI 黑名单并触发 user.sessions_revoked Webhook。",
         "security": [{ "cookieAuth": [] }],
         "parameters": [
           {
@@ -395,7 +651,7 @@
       "post": {
         "tags": ["Security"],
         "summary": "一键下线其他所有设备",
-        "description": "单事务原子递增 session_version、批量吊销旧会话并为当前设备重签 HttpOnly Cookie 与登记新活跃会话，提交后容错写入旧会话黑名单并清理资料缓存。",
+        "description": "单事务原子递增 session_version、批量吊销旧会话并为当前设备重签 HttpOnly Cookie 与登记新活跃会话，提交后容错写入旧会话黑名单、清理资料缓存并触发 user.sessions_revoked Webhook。",
         "security": [{ "cookieAuth": [] }],
         "responses": {
           "200": {
@@ -420,8 +676,8 @@
     "/api/account/audit-logs": {
       "get": {
         "tags": ["Security"],
-        "summary": "分页查询安全审计日志",
-        "description": "按时间倒序分页返回当前账户的安全审计事件，支持按分类筛选。",
+        "summary": "分页查询安全审计日志（支持 Keyset 游标与 offset 兼容）",
+        "description": "按 (createdAt DESC, id DESC) 稳定顺序分页返回当前账户的安全审计事件，支持按分类筛选、高效 O(1) Base64url Keyset 游标分页（非法游标返回 400 INVALID_CURSOR）并 100% 兼容传统 offset 分页。",
         "security": [{ "cookieAuth": [] }],
         "parameters": [
           {
@@ -435,8 +691,15 @@
             "name": "offset",
             "in": "query",
             "required": false,
-            "description": "分页偏移量（0～10000，默认 0）",
+            "description": "传统分页偏移量（0～10000，默认 0；传入 cursor 时自动忽略 offset）",
             "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "由上一页响应 nextCursor 返回的 Base64url Keyset 游标令牌",
+            "schema": { "type": "string", "maxLength": 512 }
           },
           {
             "name": "category",
@@ -476,6 +739,11 @@
         "in": "cookie",
         "name": "portal_session",
         "description": "HttpOnly + SameSite=Lax JWT 会话 Cookie（含 aud=\"portal\" 受众隔离；多项目部署时可通过 SESSION_COOKIE_NAME 环境变量自定义名称）"
+      },
+      "metricsBearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Prometheus 指标采集专用静态 Bearer 令牌（由 METRICS_BEARER_TOKEN 环境变量配置）"
       }
     },
     "headers": {
@@ -498,11 +766,15 @@
       "SessionClearCookie": {
         "description": "清除会话 Cookie（Max-Age=0）",
         "schema": { "type": "string" }
+      },
+      "OAuthStateSetCookie": {
+        "description": "下发 10 分钟有效期 HMAC 签名 HttpOnly; SameSite=Lax OAuth 状态 Cookie",
+        "schema": { "type": "string" }
       }
     },
     "responses": {
       "BadRequestError": {
-        "description": "请求参数、校验规则或业务前置条件未满足",
+        "description": "请求参数、游标格式、校验规则或业务前置条件未满足",
         "headers": {
           "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
           "Cache-Control": { "$ref": "#/components/headers/NoStore" }
@@ -552,6 +824,30 @@
           }
         }
       },
+      "MetricsUnauthorizedError": {
+        "description": "缺失或无效的 Prometheus Bearer 采集令牌（UNAUTHORIZED）",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      },
+      "MetricsDisabledError": {
+        "description": "未配置 METRICS_BEARER_TOKEN 时监控端点默认关闭（METRICS_DISABLED）",
+        "headers": {
+          "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiError" }
+          }
+        }
+      },
       "CsrfForbiddenError": {
         "description": "跨站 Origin 或 Sec-Fetch-Site 校验未通过（CSRF_FORBIDDEN）",
         "headers": {
@@ -577,7 +873,7 @@
         }
       },
       "NotFoundError": {
-        "description": "目标账户或活跃会话不存在（ACCOUNT_NOT_FOUND / SESSION_NOT_FOUND）",
+        "description": "目标账户、活跃会话、外部身份或 OAuth 提供商不存在/未启用",
         "headers": {
           "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
           "Cache-Control": { "$ref": "#/components/headers/NoStore" }
@@ -589,7 +885,7 @@
         }
       },
       "ConflictError": {
-        "description": "资源冲突（例如邮箱已被注册 EMAIL_ALREADY_EXISTS）",
+        "description": "资源冲突（如 EMAIL_ALREADY_EXISTS / IDENTITY_ALREADY_LINKED / OAUTH_EMAIL_UNVERIFIED）",
         "headers": {
           "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
           "Cache-Control": { "$ref": "#/components/headers/NoStore" }
@@ -664,6 +960,8 @@
           "CANNOT_REVOKE_CURRENT_SESSION",
           "SESSION_NOT_FOUND",
           "INVALID_SESSION_ID",
+          "INVALID_ID",
+          "INVALID_CURSOR",
           "CSRF_FORBIDDEN",
           "VALIDATION_ERROR",
           "INVALID_JSON",
@@ -674,7 +972,21 @@
           "ACCOUNT_NOT_FOUND",
           "LOGIN_UPDATE_FAILED",
           "PASSWORD_CHANGE_FAILED",
-          "PASSWORD_RESET_FAILED"
+          "PASSWORD_RESET_FAILED",
+          "OAUTH_PROVIDER_DISABLED",
+          "OAUTH_PROVIDER_MISCONFIGURED",
+          "OAUTH_DISCOVERY_FAILED",
+          "OAUTH_ACCESS_DENIED",
+          "OAUTH_INVALID_STATE",
+          "OAUTH_NONCE_MISMATCH",
+          "OAUTH_CODE_EXCHANGE_FAILED",
+          "OAUTH_PROFILE_FETCH_FAILED",
+          "OAUTH_EMAIL_REQUIRED",
+          "OAUTH_EMAIL_UNVERIFIED",
+          "IDENTITY_ALREADY_LINKED",
+          "IDENTITY_NOT_FOUND",
+          "CANNOT_UNLINK_LAST_AUTH_METHOD",
+          "METRICS_DISABLED"
         ]
       },
       "ApiError": {
@@ -729,6 +1041,147 @@
           },
           "uptimeSeconds": { "type": "integer", "minimum": 0 },
           "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "LivenessStatus": {
+        "type": "object",
+        "required": ["status", "app", "uptimeSeconds", "timestamp"],
+        "properties": {
+          "status": { "const": "alive" },
+          "app": { "type": "string", "example": "portal" },
+          "uptimeSeconds": { "type": "integer", "minimum": 0 },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ReadinessStatus": {
+        "type": "object",
+        "required": [
+          "status",
+          "app",
+          "db",
+          "redis",
+          "mode",
+          "uptimeSeconds",
+          "timestamp"
+        ],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "not_ready"] },
+          "app": { "type": "string", "example": "portal" },
+          "db": { "type": "string", "enum": ["up", "down"] },
+          "redis": { "type": "string", "enum": ["up", "down"] },
+          "mode": {
+            "type": "object",
+            "required": ["db", "redis"],
+            "properties": {
+              "db": { "type": "string", "enum": ["postgres", "pglite"] },
+              "redis": { "type": "string", "enum": ["redis", "memory"] }
+            }
+          },
+          "latencyMs": {
+            "type": "object",
+            "required": ["db", "redis"],
+            "properties": {
+              "db": { "type": "number" },
+              "redis": { "type": "number" }
+            }
+          },
+          "uptimeSeconds": { "type": "integer", "minimum": 0 },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "OAuthProviderInfo": {
+        "type": "object",
+        "required": ["id", "name", "enabled"],
+        "properties": {
+          "id": { "type": "string", "example": "github" },
+          "name": { "type": "string", "example": "GitHub" },
+          "enabled": { "type": "boolean" }
+        }
+      },
+      "OAuthProvidersSuccessResponse": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "const": true },
+          "data": {
+            "type": "object",
+            "required": ["providers"],
+            "properties": {
+              "providers": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/OAuthProviderInfo" }
+              }
+            }
+          }
+        }
+      },
+      "UserIdentityItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "provider",
+          "providerAccountId",
+          "providerEmail",
+          "emailVerified",
+          "displayName",
+          "avatarUrl",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "provider": { "type": "string" },
+          "providerAccountId": { "type": "string" },
+          "providerEmail": { "type": ["string", "null"], "format": "email" },
+          "emailVerified": { "type": "boolean" },
+          "displayName": { "type": "string" },
+          "avatarUrl": { "type": ["string", "null"] },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "UserIdentitiesSuccessResponse": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "const": true },
+          "data": {
+            "type": "object",
+            "required": [
+              "identities",
+              "hasPassword",
+              "canUnlink",
+              "availableProviders"
+            ],
+            "properties": {
+              "identities": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/UserIdentityItem" }
+              },
+              "hasPassword": { "type": "boolean" },
+              "canUnlink": { "type": "boolean" },
+              "availableProviders": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/OAuthProviderInfo" }
+              }
+            }
+          }
+        }
+      },
+      "UnlinkIdentitySuccessResponse": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "const": true },
+          "data": {
+            "type": "object",
+            "required": ["unlinkedId", "provider", "message"],
+            "properties": {
+              "unlinkedId": { "type": "string", "format": "uuid" },
+              "provider": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
         }
       },
       "AccountProfile": {
@@ -818,9 +1271,14 @@
       },
       "ChangePasswordRequest": {
         "type": "object",
-        "required": ["currentPassword", "code", "newPassword", "confirmPassword"],
+        "required": ["code", "newPassword", "confirmPassword"],
         "properties": {
-          "currentPassword": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "currentPassword": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "已设置本地密码时必填；纯 OAuth 无密码账户首次设密时可省略"
+          },
           "code": { "type": "string", "pattern": "^\\d{6}$" },
           "newPassword": { "type": "string", "minLength": 8, "maxLength": 64 },
           "confirmPassword": { "type": "string", "minLength": 1, "maxLength": 64 }
@@ -1031,7 +1489,11 @@
               "total": { "type": "integer", "minimum": 0 },
               "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
               "offset": { "type": "integer", "minimum": 0, "maximum": 10000 },
-              "hasMore": { "type": "boolean" }
+              "hasMore": { "type": "boolean" },
+              "nextCursor": {
+                "type": ["string", "null"],
+                "description": "下一页 Base64url Keyset 游标（无更多记录时为 null）"
+              }
             }
           }
         }

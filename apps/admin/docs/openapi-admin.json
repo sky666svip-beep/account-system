@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Account Admin Console API",
-    "version": "2.0.0",
-    "description": "配套后台管理系统（@account-system/admin v2.0.0）REST API 契约。采用独立 ADMIN_JWT_SECRET、强制受众 aud=\"admin\"、独立 HttpOnly Cookie（admin_session）、admin_sessions 会话存在性与吊销强校验及集中式 CORE_ADMIN_PERMISSIONS 三级 RBAC（super_admin / admin / auditor）权限模型；登录与自主改密均受双维度加权滑动窗口限流保护；鉴权失败返回 401 时立即下发 Max-Age=0 清除失效 Cookie；对 C 端用户的状态停用、资料修改、密码重置与强踢会话采用单事务收口并实时联动门户 Redis 缓存与黑名单；清理任务受原子分布式互斥锁保护。所有接口响应统一附带 X-Request-Id 与 Cache-Control: no-store。"
+    "version": "3.0.0",
+    "description": "配套后台管理系统（@account-system/admin v3.0.0）REST API 契约。采用独立 ADMIN_JWT_SECRET、强制受众 aud=\"admin\"、独立 HttpOnly Cookie（admin_session）、admin_sessions 会话存在性与吊销强校验及集中式 CORE_ADMIN_PERMISSIONS 三级 RBAC（super_admin / admin / auditor）权限模型；支持百万级 Keyset 游标分页与防 CSV 公式注入流式导出、后台用户批量治理与实时跨端缓存/黑名单联动、用户外部 OAuth/OIDC 身份详情、完整 Webhook 端点与投递管理（含 SSRF 防护与 HMAC-SHA256 验签）、Kubernetes /api/live & /api/ready 探针与 Bearer 鉴权 Prometheus /api/metrics 指标。所有接口响应统一附带 X-Request-Id 与 Cache-Control: no-store。"
   },
   "servers": [
     {
@@ -12,13 +12,14 @@
     }
   ],
   "tags": [
-    { "name": "Health", "description": "容器健康探针与依赖延迟可观测性" },
+    { "name": "Health", "description": "容器健康探针、K8s /api/live & /api/ready 与 Prometheus /api/metrics 可观测性" },
     { "name": "AdminAuth", "description": "独立管理员登录、登出与个人中心会话/改密" },
     { "name": "Overview", "description": "运营总览核心指标、14 日趋势与实时告警" },
-    { "name": "Users", "description": "C 端门户用户全生命周期管控与跨端实时治理" },
-    { "name": "AuditLogs", "description": "全站用户安全审计日志与管理员操作审计日志" },
+    { "name": "Users", "description": "C 端门户用户全生命周期管控、批量治理、外部身份详情与跨端实时治理" },
+    { "name": "AuditLogs", "description": "全站用户安全审计日志、管理员操作审计日志及 CSV/JSONL 流式导出" },
     { "name": "Admins", "description": "管理员账号管理与防自锁不变量（super_admin 专属写操作）" },
-    { "name": "System", "description": "系统健康监控、表体量统计、基线预检与历史数据分批清理" }
+    { "name": "Webhooks", "description": "Webhook 订阅端点 CRUD、SSRF 防护、密钥轮换、连通性探测与投递重投" },
+    { "name": "System", "description": "系统健康监控、9 表体量统计、基线预检与历史数据分批清理" }
   ],
   "paths": {
     "/api/health": {
@@ -41,6 +42,102 @@
               "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
             },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthStatus" } } }
+          }
+        }
+      }
+    },
+    "/api/live": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Kubernetes 存活探针（零外部依赖 I/O）",
+        "responses": {
+          "200": {
+            "description": "进程存活正常",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LivenessStatus" } } }
+          }
+        }
+      }
+    },
+    "/api/ready": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Kubernetes 就绪探针（实时校验数据库与缓存连通性）",
+        "responses": {
+          "200": {
+            "description": "核心依赖就绪，可承接流量",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReadinessStatus" } } }
+          },
+          "503": {
+            "description": "至少一个核心依赖未就绪",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReadinessStatus" } } }
+          }
+        }
+      }
+    },
+    "/api/metrics": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Prometheus 监控指标端点（需 METRICS_BEARER_TOKEN Bearer 鉴权）",
+        "description": "未配置环境变量 METRICS_BEARER_TOKEN 时返回 404 METRICS_DISABLED；携带错误或缺失 Bearer 令牌时返回 401 UNAUTHORIZED。",
+        "security": [{ "MetricsBearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "返回 Prometheus 文本格式指标",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": {
+              "text/plain": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": {
+            "description": "Bearer 令牌缺失或校验未通过",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+          },
+          "404": {
+            "description": "未启用监控指标端点（METRICS_DISABLED）",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "const": false },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string", "const": "METRICS_DISABLED" },
+                        "message": { "type": "string" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -235,7 +332,8 @@
           { "name": "sortBy", "in": "query", "schema": { "type": "string", "enum": ["createdAt", "lastLoginAt", "loginCount"], "default": "createdAt" } },
           { "name": "sortOrder", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"], "default": "desc" } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
-          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } },
+          { "name": "cursor", "in": "query", "description": "Keyset 游标令牌（与当前 sortBy/sortOrder 绑定，传入时自动突破 offset <= 10,000 限制）", "schema": { "type": "string", "maxLength": 512 } }
         ],
         "responses": {
           "200": {
@@ -288,6 +386,91 @@
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ApiError" },
           "409": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/users/batch-status": {
+      "post": {
+        "tags": ["Users"],
+        "summary": "后台批量启用或禁用门户用户（users:write）",
+        "description": "单事务批量更新 1~100 名用户状态（跳过已处于目标状态者，不存在 ID 记入 failures）；禁用时原子递增 session_version 并批量吊销全端 user_sessions，提交后并发清理门户资料缓存、写入黑名单、落盘双侧审计并触发 user.disabled/user.enabled Webhook。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["userIds", "status"],
+                "properties": {
+                  "userIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": { "type": "string", "format": "uuid" }
+                  },
+                  "status": { "type": "string", "enum": ["active", "disabled"] },
+                  "reason": { "type": "string", "maxLength": 200 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "批量状态更新完成（含更新/跳过/失败汇总）",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminBatchUserStatusEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/users/batch-revoke-sessions": {
+      "post": {
+        "tags": ["Users"],
+        "summary": "后台批量强制下线门户用户全端会话（users:write）",
+        "description": "单事务批量递增 1~100 名用户 session_version 并吊销全部活跃 user_sessions，提交后并发清理门户资料缓存、写入黑名单、落盘双侧审计并触发 user.sessions_revoked Webhook。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["userIds"],
+                "properties": {
+                  "userIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": { "type": "string", "format": "uuid" }
+                  },
+                  "reason": { "type": "string", "maxLength": 200 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "批量强制下线完成",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminBatchRevokeSessionsEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
           "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
         }
       }
@@ -521,7 +704,8 @@
           },
           { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "success", "failure"], "default": "all" } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
-          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } },
+          { "name": "cursor", "in": "query", "description": "Keyset 游标令牌（与当前 sortBy/sortOrder 绑定，传入时自动突破 offset <= 10,000 限制）", "schema": { "type": "string", "maxLength": 512 } }
         ],
         "responses": {
           "200": {
@@ -538,6 +722,57 @@
         }
       }
     },
+    "/api/admin/audit-logs/export": {
+      "get": {
+        "tags": ["AuditLogs"],
+        "summary": "流式导出全站用户安全审计日志（audit:read）",
+        "description": "支持 csv（含 UTF-8 BOM 与 OWASP 防公式注入转义）与 jsonl（NDJSON）流式下载，单次上限 50,000 行，前置独立导出限流（每管理员每 5 分钟 10 次）并强制写入 audit_logs_exported 审计日志。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "jsonl"], "default": "csv" } },
+          { "name": "search", "in": "query", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "userId", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "category", "in": "query", "schema": { "type": "string", "enum": ["all", "auth", "password", "account"], "default": "all" } },
+          {
+            "name": "eventType",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "login_success",
+                "login_failed",
+                "logout",
+                "register",
+                "password_changed",
+                "password_reset",
+                "profile_updated",
+                "session_revoked",
+                "other_sessions_revoked"
+              ]
+            }
+          },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "success", "failure"], "default": "all" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "流式返回 CSV 或 JSONL 审计日志附件",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Content-Disposition": { "$ref": "#/components/headers/Content-Disposition" }
+            },
+            "content": {
+              "text/csv": { "schema": { "type": "string" } },
+              "application/x-ndjson": { "schema": { "type": "string" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" }
+        }
+      }
+    },
     "/api/admin/admins": {
       "get": {
         "tags": ["Admins"],
@@ -548,7 +783,8 @@
           { "name": "role", "in": "query", "schema": { "type": "string", "enum": ["all", "super_admin", "admin", "auditor"], "default": "all" } },
           { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "active", "disabled"], "default": "all" } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
-          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } },
+          { "name": "cursor", "in": "query", "description": "Keyset 游标令牌（与当前 sortBy/sortOrder 绑定，传入时自动突破 offset <= 10,000 限制）", "schema": { "type": "string", "maxLength": 512 } }
         ],
         "responses": {
           "200": {
@@ -743,7 +979,15 @@
                     "admin_password_reset",
                     "admin_session_revoked",
                     "admin_sessions_revoked",
-                    "system_cleanup_triggered"
+                    "system_cleanup_triggered",
+                    "users_batch_status_updated",
+                    "users_batch_sessions_revoked",
+                    "users_exported",
+                    "audit_logs_exported",
+                    "webhook_created",
+                    "webhook_updated",
+                    "webhook_deleted",
+                    "webhook_tested"
                   ]
                 },
                 {
@@ -761,7 +1005,7 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "enum": ["user", "user_session", "admin", "admin_session", "system"]
+                  "enum": ["user", "user_session", "admin", "admin_session", "system", "webhook"]
                 },
                 {
                   "type": "string",
@@ -773,7 +1017,8 @@
           },
           { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "success", "failure"], "default": "all" } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
-          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } }
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } },
+          { "name": "cursor", "in": "query", "description": "Keyset 游标令牌（与当前 sortBy/sortOrder 绑定，传入时自动突破 offset <= 10,000 限制）", "schema": { "type": "string", "maxLength": 512 } }
         ],
         "responses": {
           "200": {
@@ -787,6 +1032,280 @@
           "400": { "$ref": "#/components/responses/ApiError" },
           "401": { "$ref": "#/components/responses/UnauthorizedError" },
           "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/admin-logs/export": {
+      "get": {
+        "tags": ["AuditLogs"],
+        "summary": "流式导出管理员操作审计日志（audit:read）",
+        "description": "支持 csv（含 UTF-8 BOM 与 OWASP 防公式注入转义）与 jsonl（NDJSON）流式下载，单次上限 50,000 行，前置独立导出限流（每管理员每 5 分钟 10 次）并强制写入 audit_logs_exported 审计日志。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["csv", "jsonl"], "default": "csv" } },
+          { "name": "search", "in": "query", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "adminId", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "action", "in": "query", "schema": { "type": "string", "pattern": "^[a-z0-9_.:-]{1,64}$" } },
+          { "name": "targetType", "in": "query", "schema": { "type": "string", "pattern": "^[a-z0-9_.:-]{1,32}$", "maxLength": 32 } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "success", "failure"], "default": "all" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "流式返回 CSV 或 JSONL 管理员操作日志附件",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Content-Disposition": { "$ref": "#/components/headers/Content-Disposition" }
+            },
+            "content": {
+              "text/csv": { "schema": { "type": "string" } },
+              "application/x-ndjson": { "schema": { "type": "string" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "429": { "$ref": "#/components/responses/RateLimitedError" }
+        }
+      }
+    },
+    "/api/admin/webhooks": {
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "获取全部 Webhook 订阅端点列表（webhooks:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "返回脱敏 Webhook 端点列表（严禁返回密钥密文）",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpointListEnvelope" } } }
+          },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" }
+        }
+      },
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "创建 Webhook 订阅端点（webhooks:write）",
+        "description": "强制执行 SSRF 协议/DNS/私网拦截（失败返回 400 WEBHOOK_URL_FORBIDDEN），使用 AES-256-GCM 密文落库并仅在本次响应一次性返回明文 whsec_ 签名密钥。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "url", "events"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+                  "url": { "type": "string", "format": "uri", "maxLength": 512 },
+                  "events": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": { "type": "string" }
+                  },
+                  "description": { "type": "string", "maxLength": 256, "default": "" },
+                  "status": { "type": "string", "enum": ["active", "disabled"], "default": "active" },
+                  "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 30000, "default": 5000 },
+                  "maxRetries": { "type": "integer", "minimum": 0, "maximum": 10, "default": 5 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "创建成功并一次性返回明文签名密钥",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpointCreatedEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      }
+    },
+    "/api/admin/webhooks/{webhookId}": {
+      "patch": {
+        "tags": ["Webhooks"],
+        "summary": "更新 Webhook 端点配置（webhooks:write）",
+        "description": "修改 url 时强检 SSRF（400 WEBHOOK_URL_FORBIDDEN）；不存在返回 404 WEBHOOK_NOT_FOUND。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "webhookId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "minProperties": 1,
+                "properties": {
+                  "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+                  "url": { "type": "string", "format": "uri", "maxLength": 512 },
+                  "events": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": { "type": "string" }
+                  },
+                  "description": { "type": "string", "maxLength": 256 },
+                  "status": { "type": "string", "enum": ["active", "disabled"] },
+                  "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 30000 },
+                  "maxRetries": { "type": "integer", "minimum": 0, "maximum": 10 },
+                  "rotateSecret": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpointUpdatedEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" },
+          "413": { "$ref": "#/components/responses/PayloadTooLargeError" }
+        }
+      },
+      "delete": {
+        "tags": ["Webhooks"],
+        "summary": "删除 Webhook 端点并级联清理投递历史（webhooks:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "webhookId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpointDeletedEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/webhooks/{webhookId}/rotate-secret": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "轮换 Webhook 端点签名密钥（webhooks:write）",
+        "description": "生成新 whsec_ 密钥、AES-256-GCM 密文覆写落库，仅本次一次性返回新明文密钥。",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "webhookId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "密钥轮换成功",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpointCreatedEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/webhooks/{webhookId}/test": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "发送同步 webhook.ping 连通性测试事件（webhooks:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "webhookId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "测试投递执行完成（返回投递状态、HTTP 状态码与耗时）",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookTestPingEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/webhooks/{webhookId}/deliveries": {
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "分页查询指定 Webhook 端点历史投递记录（webhooks:read）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "webhookId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["all", "pending", "retrying", "delivered", "dead_letter"], "default": "all" } },
+          { "name": "eventType", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string", "maxLength": 512 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回投递记录分页列表",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookDeliveryListEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/api/admin/webhooks/deliveries/{deliveryId}/retry": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "手动立即重投单条 Webhook 投递记录（webhooks:write）",
+        "security": [{ "AdminSessionCookie": [] }],
+        "parameters": [
+          { "name": "deliveryId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "重投完成并返回更新后的投递记录",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/X-Request-Id" },
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WebhookDeliveryItemEnvelope" } } }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "401": { "$ref": "#/components/responses/UnauthorizedError" },
+          "403": { "$ref": "#/components/responses/ApiError" },
+          "404": { "$ref": "#/components/responses/ApiError" }
         }
       }
     },
@@ -825,6 +1344,7 @@
                   "sessionRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
                   "auditLogRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
                   "adminAuditLogRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
+                  "webhookDeliveryRetentionDays": { "type": "integer", "minimum": 1, "maximum": 3650 },
                   "batchSize": { "type": "integer", "minimum": 1, "maximum": 1000 },
                   "maxBatches": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
                 }
@@ -857,6 +1377,11 @@
         "in": "cookie",
         "name": "admin_session",
         "description": "独立 HttpOnly 管理员会话 Cookie（默认 admin_session，可通过 ADMIN_SESSION_COOKIE_NAME 隔离）。"
+      },
+      "MetricsBearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Prometheus /api/metrics 独立 Bearer 鉴权令牌（需匹配服务端 METRICS_BEARER_TOKEN 环境变量）。"
       }
     },
     "headers": {
@@ -867,6 +1392,10 @@
       "Cache-Control": {
         "description": "禁止浏览器与代理缓存敏感鉴权或管理响应",
         "schema": { "type": "string", "const": "no-store" }
+      },
+      "Content-Disposition": {
+        "description": "流式导出文件下载附件头（attachment; filename=\"...\"）",
+        "schema": { "type": "string" }
       },
       "Set-Cookie": {
         "description": "写入或清除独立管理员 HttpOnly 会话 Cookie（admin_session；登出及携带失效会话 Cookie 触发 401 时下发 Max-Age=0）",
@@ -964,6 +1493,11 @@
           "LAST_SUPER_ADMIN_PROTECTED",
           "CANNOT_REVOKE_CURRENT_SESSION",
           "CLEANUP_IN_PROGRESS",
+          "INVALID_CURSOR",
+          "WEBHOOK_URL_FORBIDDEN",
+          "WEBHOOK_NOT_FOUND",
+          "WEBHOOK_DELIVERY_NOT_FOUND",
+          "WEBHOOK_PING_FAILED",
           "RATE_LIMITED",
           "LOGIN_UPDATE_FAILED",
           "PASSWORD_CHANGE_FAILED",
@@ -1011,6 +1545,107 @@
           },
           "uptimeSeconds": { "type": "integer" },
           "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "LivenessStatus": {
+        "type": "object",
+        "required": ["status", "app", "uptimeSeconds", "timestamp"],
+        "properties": {
+          "status": { "type": "string", "const": "alive" },
+          "app": { "type": "string" },
+          "uptimeSeconds": { "type": "integer" },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ReadinessStatus": {
+        "type": "object",
+        "required": ["status", "app", "db", "redis", "mode", "uptimeSeconds", "timestamp"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "not_ready"] },
+          "app": { "type": "string" },
+          "db": { "type": "string", "enum": ["up", "down"] },
+          "redis": { "type": "string", "enum": ["up", "down"] },
+          "mode": {
+            "type": "object",
+            "required": ["db", "redis"],
+            "properties": {
+              "db": { "type": "string", "enum": ["postgres", "pglite"] },
+              "redis": { "type": "string", "enum": ["redis", "memory"] }
+            }
+          },
+          "latencyMs": {
+            "type": "object",
+            "required": ["db", "redis"],
+            "properties": {
+              "db": { "type": "number" },
+              "redis": { "type": "number" }
+            }
+          },
+          "uptimeSeconds": { "type": "integer" },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "UserIdentityItem": {
+        "type": "object",
+        "required": ["id", "provider", "providerAccountId", "providerEmail", "emailVerified", "displayName", "avatarUrl", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "provider": { "type": "string" },
+          "providerAccountId": { "type": "string" },
+          "providerEmail": { "type": ["string", "null"] },
+          "emailVerified": { "type": "boolean" },
+          "displayName": { "type": "string" },
+          "avatarUrl": { "type": ["string", "null"] },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminBatchOperationFailure": {
+        "type": "object",
+        "required": ["userId", "code", "message"],
+        "properties": {
+          "userId": { "type": "string", "format": "uuid" },
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      },
+      "WebhookEndpointItem": {
+        "type": "object",
+        "required": ["id", "name", "url", "secretPrefix", "events", "status", "description", "timeoutMs", "maxRetries", "createdBy", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "name": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "secretPrefix": { "type": "string" },
+          "events": { "type": "array", "items": { "type": "string" } },
+          "status": { "type": "string", "enum": ["active", "disabled"] },
+          "description": { "type": "string" },
+          "timeoutMs": { "type": "integer" },
+          "maxRetries": { "type": "integer" },
+          "createdBy": { "type": ["string", "null"], "format": "uuid" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WebhookDeliveryItem": {
+        "type": "object",
+        "required": ["id", "endpointId", "eventId", "eventType", "status", "attemptCount", "maxAttempts", "nextAttemptAt", "lastHttpStatus", "lastError", "lastDurationMs", "deliveredAt", "createdAt", "updatedAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "endpointId": { "type": "string", "format": "uuid" },
+          "endpointName": { "type": "string" },
+          "eventId": { "type": "string", "format": "uuid" },
+          "eventType": { "type": "string" },
+          "status": { "type": "string", "enum": ["pending", "retrying", "delivered", "dead_letter"] },
+          "attemptCount": { "type": "integer" },
+          "maxAttempts": { "type": "integer" },
+          "nextAttemptAt": { "type": ["string", "null"], "format": "date-time" },
+          "lastHttpStatus": { "type": ["integer", "null"] },
+          "lastError": { "type": "string" },
+          "lastDurationMs": { "type": ["integer", "null"] },
+          "deliveredAt": { "type": ["string", "null"], "format": "date-time" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
         }
       },
       "AdminProfile": {
@@ -1193,7 +1828,20 @@
       },
       "AdminTableStats": {
         "type": "object",
-        "required": ["users", "userSessions", "activeUserSessions", "securityAuditLogs", "adminUsers", "adminSessions", "activeAdminSessions", "adminAuditLogs"],
+        "required": [
+          "users",
+          "userSessions",
+          "activeUserSessions",
+          "securityAuditLogs",
+          "adminUsers",
+          "adminSessions",
+          "activeAdminSessions",
+          "adminAuditLogs",
+          "userIdentities",
+          "webhookEndpoints",
+          "webhookDeliveries",
+          "deadLetterWebhookDeliveries"
+        ],
         "properties": {
           "users": { "type": "integer" },
           "userSessions": { "type": "integer" },
@@ -1202,7 +1850,11 @@
           "adminUsers": { "type": "integer" },
           "adminSessions": { "type": "integer" },
           "activeAdminSessions": { "type": "integer" },
-          "adminAuditLogs": { "type": "integer" }
+          "adminAuditLogs": { "type": "integer" },
+          "userIdentities": { "type": "integer" },
+          "webhookEndpoints": { "type": "integer" },
+          "webhookDeliveries": { "type": "integer" },
+          "deadLetterWebhookDeliveries": { "type": "integer" }
         }
       },
       "AdminPreflightIssue": {
@@ -1235,14 +1887,17 @@
           "deletedAuditLogs",
           "deletedAdminSessions",
           "deletedAdminAuditLogs",
+          "deletedWebhookDeliveries",
           "sessionBatches",
           "auditLogBatches",
           "adminSessionBatches",
           "adminAuditLogBatches",
+          "webhookDeliveryBatches",
           "truncated",
           "sessionCutoff",
           "auditCutoff",
-          "adminAuditCutoff"
+          "adminAuditCutoff",
+          "webhookDeliveryCutoff"
         ],
         "properties": {
           "mode": { "type": "string", "enum": ["postgres", "pglite"] },
@@ -1250,14 +1905,17 @@
           "deletedAuditLogs": { "type": "integer" },
           "deletedAdminSessions": { "type": "integer" },
           "deletedAdminAuditLogs": { "type": "integer" },
+          "deletedWebhookDeliveries": { "type": "integer" },
           "sessionBatches": { "type": "integer" },
           "auditLogBatches": { "type": "integer" },
           "adminSessionBatches": { "type": "integer" },
           "adminAuditLogBatches": { "type": "integer" },
+          "webhookDeliveryBatches": { "type": "integer" },
           "truncated": { "type": "boolean" },
           "sessionCutoff": { "type": "string", "format": "date-time" },
           "auditCutoff": { "type": "string", "format": "date-time" },
-          "adminAuditCutoff": { "type": "string", "format": "date-time" }
+          "adminAuditCutoff": { "type": "string", "format": "date-time" },
+          "webhookDeliveryCutoff": { "type": "string", "format": "date-time" }
         }
       },
       "AdminProfileEnvelope": {
@@ -1389,13 +2047,51 @@
           "ok": { "type": "boolean", "const": true },
           "data": {
             "type": "object",
-            "required": ["users", "total", "limit", "offset", "hasMore"],
+            "required": ["users", "total", "limit", "offset", "hasMore", "nextCursor"],
             "properties": {
               "users": { "type": "array", "items": { "$ref": "#/components/schemas/AdminUserListItem" } },
               "total": { "type": "integer" },
               "limit": { "type": "integer" },
               "offset": { "type": "integer" },
-              "hasMore": { "type": "boolean" }
+              "hasMore": { "type": "boolean" },
+              "nextCursor": { "type": ["string", "null"] }
+            }
+          }
+        }
+      },
+      "AdminBatchUserStatusEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["requestedCount", "updatedCount", "skippedCount", "status", "failures", "message"],
+            "properties": {
+              "requestedCount": { "type": "integer" },
+              "updatedCount": { "type": "integer" },
+              "skippedCount": { "type": "integer" },
+              "status": { "type": "string", "enum": ["active", "disabled"] },
+              "failures": { "type": "array", "items": { "$ref": "#/components/schemas/AdminBatchOperationFailure" } },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "AdminBatchRevokeSessionsEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["requestedCount", "affectedUserCount", "revokedSessionCount", "failures", "message"],
+            "properties": {
+              "requestedCount": { "type": "integer" },
+              "affectedUserCount": { "type": "integer" },
+              "revokedSessionCount": { "type": "integer" },
+              "failures": { "type": "array", "items": { "$ref": "#/components/schemas/AdminBatchOperationFailure" } },
+              "message": { "type": "string" }
             }
           }
         }
@@ -1419,11 +2115,12 @@
           "ok": { "type": "boolean", "const": true },
           "data": {
             "type": "object",
-            "required": ["user", "activeSessions", "recentAuditLogs"],
+            "required": ["user", "activeSessions", "recentAuditLogs", "linkedIdentities"],
             "properties": {
               "user": { "$ref": "#/components/schemas/AccountProfileWithVersion" },
               "activeSessions": { "type": "array", "items": { "$ref": "#/components/schemas/ActiveSessionItem" } },
-              "recentAuditLogs": { "type": "array", "items": { "$ref": "#/components/schemas/AuditLogItem" } }
+              "recentAuditLogs": { "type": "array", "items": { "$ref": "#/components/schemas/AuditLogItem" } },
+              "linkedIdentities": { "type": "array", "items": { "$ref": "#/components/schemas/UserIdentityItem" } }
             }
           }
         }
@@ -1478,13 +2175,14 @@
           "ok": { "type": "boolean", "const": true },
           "data": {
             "type": "object",
-            "required": ["logs", "total", "limit", "offset", "hasMore"],
+            "required": ["logs", "total", "limit", "offset", "hasMore", "nextCursor"],
             "properties": {
               "logs": { "type": "array", "items": { "$ref": "#/components/schemas/AdminGlobalSecurityLogItem" } },
               "total": { "type": "integer" },
               "limit": { "type": "integer" },
               "offset": { "type": "integer" },
-              "hasMore": { "type": "boolean" }
+              "hasMore": { "type": "boolean" },
+              "nextCursor": { "type": ["string", "null"] }
             }
           }
         }
@@ -1496,13 +2194,14 @@
           "ok": { "type": "boolean", "const": true },
           "data": {
             "type": "object",
-            "required": ["admins", "total", "limit", "offset", "hasMore"],
+            "required": ["admins", "total", "limit", "offset", "hasMore", "nextCursor"],
             "properties": {
               "admins": { "type": "array", "items": { "$ref": "#/components/schemas/AdminAccountListItem" } },
               "total": { "type": "integer" },
               "limit": { "type": "integer" },
               "offset": { "type": "integer" },
-              "hasMore": { "type": "boolean" }
+              "hasMore": { "type": "boolean" },
+              "nextCursor": { "type": ["string", "null"] }
             }
           }
         }
@@ -1526,13 +2225,126 @@
           "ok": { "type": "boolean", "const": true },
           "data": {
             "type": "object",
-            "required": ["logs", "total", "limit", "offset", "hasMore"],
+            "required": ["logs", "total", "limit", "offset", "hasMore", "nextCursor"],
             "properties": {
               "logs": { "type": "array", "items": { "$ref": "#/components/schemas/AdminAuditLogItem" } },
               "total": { "type": "integer" },
               "limit": { "type": "integer" },
               "offset": { "type": "integer" },
-              "hasMore": { "type": "boolean" }
+              "hasMore": { "type": "boolean" },
+              "nextCursor": { "type": ["string", "null"] }
+            }
+          }
+        }
+      },
+      "WebhookEndpointListEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["endpoints", "total"],
+            "properties": {
+              "endpoints": { "type": "array", "items": { "$ref": "#/components/schemas/WebhookEndpointItem" } },
+              "total": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "WebhookEndpointCreatedEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["endpoint", "secret"],
+            "properties": {
+              "endpoint": { "$ref": "#/components/schemas/WebhookEndpointItem" },
+              "secret": { "type": "string", "description": "一次性明文签名密钥（whsec_...），仅此次响应返回" }
+            }
+          }
+        }
+      },
+      "WebhookEndpointUpdatedEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["endpoint"],
+            "properties": {
+              "endpoint": { "$ref": "#/components/schemas/WebhookEndpointItem" },
+              "secret": { "type": "string" }
+            }
+          }
+        }
+      },
+      "WebhookEndpointDeletedEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["deletedId", "message"],
+            "properties": {
+              "deletedId": { "type": "string", "format": "uuid" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "WebhookTestPingEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["deliveryId", "endpointId", "status", "httpStatus", "durationMs", "error"],
+            "properties": {
+              "deliveryId": { "type": "string", "format": "uuid" },
+              "endpointId": { "type": "string", "format": "uuid" },
+              "status": { "type": "string", "enum": ["pending", "retrying", "delivered", "dead_letter"] },
+              "httpStatus": { "type": ["integer", "null"] },
+              "durationMs": { "type": "integer" },
+              "error": { "type": "string" }
+            }
+          }
+        }
+      },
+      "WebhookDeliveryListEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["deliveries", "total", "limit", "offset", "hasMore", "nextCursor"],
+            "properties": {
+              "deliveries": { "type": "array", "items": { "$ref": "#/components/schemas/WebhookDeliveryItem" } },
+              "total": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "hasMore": { "type": "boolean" },
+              "nextCursor": { "type": ["string", "null"] }
+            }
+          }
+        }
+      },
+      "WebhookDeliveryItemEnvelope": {
+        "type": "object",
+        "required": ["ok", "data"],
+        "properties": {
+          "ok": { "type": "boolean", "const": true },
+          "data": {
+            "type": "object",
+            "required": ["delivery"],
+            "properties": {
+              "delivery": { "$ref": "#/components/schemas/WebhookDeliveryItem" }
             }
           }
         }
@@ -1558,7 +2370,9 @@
                   "cacheKeyPrefix",
                   "sessionRetentionDays",
                   "auditLogRetentionDays",
-                  "adminAuditLogRetentionDays"
+                  "adminAuditLogRetentionDays",
+                  "webhookDeliveryRetentionDays",
+                  "metricsEnabled"
                 ],
                 "properties": {
                   "nodeVersion": { "type": "string" },
@@ -1567,7 +2381,9 @@
                   "cacheKeyPrefix": { "type": "string" },
                   "sessionRetentionDays": { "type": "integer" },
                   "auditLogRetentionDays": { "type": "integer" },
-                  "adminAuditLogRetentionDays": { "type": "integer" }
+                  "adminAuditLogRetentionDays": { "type": "integer" },
+                  "webhookDeliveryRetentionDays": { "type": "integer" },
+                  "metricsEnabled": { "type": "boolean" }
                 }
               }
             }

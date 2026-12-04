@@ -9,8 +9,10 @@ import {
   ArrowUpRight,
   Ban,
   Check,
+  CheckCircle2,
   Copy,
   KeyRound,
+  Link2,
   LogOut,
   Monitor,
   Power,
@@ -53,6 +55,7 @@ import {
   getLocalizedAuditDetail,
   getLocalizedAuditEventLabel,
   getLocalizedDeviceLabel,
+  getLocalizedOAuthProviderLabel,
   getLocalizedTimezoneLabel,
 } from "@/lib/i18n";
 import { canManageUsers } from "@/lib/rbac";
@@ -770,7 +773,172 @@ export default function UserDetailPage() {
             </CardContent>
           </Card>
 
-          {/* 4. 实时多端活跃会话表 */}
+          {/* 4. 已关联外部身份（OAuth / OIDC 只读审计卡片） */}
+          <Card>
+            <CardHeader className="flex-row items-center justify-between gap-3">
+              <div>
+                <CardTitle>{t.userDetail.identitiesTitle}</CardTitle>
+                <CardDescription>
+                  {t.userDetail.identitiesSubtitle}
+                </CardDescription>
+              </div>
+              <Badge variant="neutral" className="tabular-mono">
+                {(detail.linkedIdentities?.length ?? 0).toLocaleString(
+                  numberLocale
+                )}
+              </Badge>
+            </CardHeader>
+            <CardContent className="p-0">
+              {!detail.linkedIdentities ||
+              detail.linkedIdentities.length === 0 ? (
+                <EmptyState
+                  icon={Link2}
+                  title={t.userDetail.identitiesEmpty}
+                  className="py-10"
+                />
+              ) : (
+                <>
+                  {/* 桌面端外部身份表 */}
+                  <div className="hidden overflow-x-auto md:block">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-hairline bg-surface-subtle/60 text-[11px] font-medium tracking-wider text-ink-secondary uppercase">
+                          <th className="px-5 py-3">
+                            {t.userDetail.colProvider}
+                          </th>
+                          <th className="px-4 py-3">
+                            {t.userDetail.colExternalId}
+                          </th>
+                          <th className="px-4 py-3">
+                            {t.userDetail.colProviderEmail}
+                          </th>
+                          <th className="px-5 py-3 text-right">
+                            {t.userDetail.colLinkedAt}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-hairline">
+                        {detail.linkedIdentities.map((identity) => (
+                          <tr
+                            key={identity.id}
+                            className="transition-colors hover:bg-surface-subtle/40"
+                          >
+                            <td className="px-5 py-3">
+                              <div className="flex items-center gap-2">
+                                <Badge variant="outline">
+                                  {getLocalizedOAuthProviderLabel(
+                                    identity.provider,
+                                    locale
+                                  )}
+                                </Badge>
+                                {identity.displayName ? (
+                                  <span className="truncate font-medium text-ink">
+                                    {identity.displayName}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-ink-secondary tabular-mono">
+                              <span className="break-all">
+                                {identity.providerAccountId}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-ink">
+                                  {identity.providerEmail ?? "--"}
+                                </span>
+                                {identity.providerEmail ? (
+                                  identity.emailVerified ? (
+                                    <Badge variant="emerald">
+                                      <CheckCircle2
+                                        className="h-3 w-3"
+                                        aria-hidden="true"
+                                      />
+                                      <span>{t.common.verified}</span>
+                                    </Badge>
+                                  ) : (
+                                    <Badge variant="neutral">
+                                      {t.common.unverified}
+                                    </Badge>
+                                  )
+                                ) : null}
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap px-5 py-3 text-right text-ink-secondary tabular-mono">
+                              {formatDateTime(
+                                identity.createdAt,
+                                clientTimeZone,
+                                locale
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* 移动端外部身份卡片 */}
+                  <div className="divide-y divide-hairline md:hidden">
+                    {detail.linkedIdentities.map((identity) => (
+                      <div key={identity.id} className="space-y-2 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Badge variant="outline">
+                              {getLocalizedOAuthProviderLabel(
+                                identity.provider,
+                                locale
+                              )}
+                            </Badge>
+                            {identity.displayName ? (
+                              <span className="text-sm font-medium text-ink">
+                                {identity.displayName}
+                              </span>
+                            ) : null}
+                          </div>
+                          {identity.providerEmail ? (
+                            identity.emailVerified ? (
+                              <Badge variant="emerald">
+                                <CheckCircle2
+                                  className="h-3 w-3"
+                                  aria-hidden="true"
+                                />
+                                <span>{t.common.verified}</span>
+                              </Badge>
+                            ) : (
+                              <Badge variant="neutral">
+                                {t.common.unverified}
+                              </Badge>
+                            )
+                          ) : null}
+                        </div>
+                        <div className="space-y-1 text-xs text-ink-secondary">
+                          <p className="break-all tabular-mono">
+                            {t.userDetail.colExternalId}:{" "}
+                            {identity.providerAccountId}
+                          </p>
+                          <p>
+                            {t.userDetail.colProviderEmail}:{" "}
+                            {identity.providerEmail ?? "--"}
+                          </p>
+                          <p className="tabular-mono">
+                            {t.userDetail.colLinkedAt}:{" "}
+                            {formatDateTime(
+                              identity.createdAt,
+                              clientTimeZone,
+                              locale
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* 5. 实时多端活跃会话表 */}
           <Card>
             <CardHeader className="flex-row items-center justify-between gap-3">
               <div>

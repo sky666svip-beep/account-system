@@ -31,6 +31,11 @@ import type {
   AdminStatus,
 } from "@account-system/shared/types";
 import type { AdminAccountListQueryInput } from "@account-system/shared/validations";
+import {
+  buildTimestampDescKeysetCondition,
+  decodeTimestampDescCursor,
+  encodeTimestampDescCursor,
+} from "@/server/repositories/keyset-helper";
 
 /** 数据库或事务执行器最小契约（兼容直连 db 与 db.transaction 的 tx） */
 export type AdminDbExecutor = Pick<
@@ -373,23 +378,43 @@ export const adminUserRepository = {
       }
     }
 
-    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const filterWhereClause =
+      conditions.length > 0 ? and(...conditions) : undefined;
+    const dataConditions = [...conditions];
+    const hasCursor = Boolean(query.cursor);
 
-    const [countResult, rows] = await Promise.all([
+    if (query.cursor) {
+      const decodedCursor = decodeTimestampDescCursor(query.cursor);
+      dataConditions.push(
+        buildTimestampDescKeysetCondition(
+          adminUsers.createdAt,
+          adminUsers.id,
+          decodedCursor
+        )
+      );
+    }
+
+    const dataWhereClause =
+      dataConditions.length > 0 ? and(...dataConditions) : undefined;
+
+    const baseDataQuery = db
+      .select(SAFE_ADMIN_COLUMNS)
+      .from(adminUsers)
+      .where(dataWhereClause)
+      .orderBy(desc(adminUsers.createdAt), desc(adminUsers.id))
+      .limit(query.limit + 1);
+
+    const [countResult, fetchedRows] = await Promise.all([
       db
         .select({ count: sql<number>`count(*)::int` })
         .from(adminUsers)
-        .where(whereClause),
-      db
-        .select(SAFE_ADMIN_COLUMNS)
-        .from(adminUsers)
-        .where(whereClause)
-        .orderBy(desc(adminUsers.createdAt))
-        .limit(query.limit)
-        .offset(query.offset),
+        .where(filterWhereClause),
+      hasCursor ? baseDataQuery : baseDataQuery.offset(query.offset),
     ]);
 
     const total = Number(countResult[0]?.count ?? 0);
+    const hasMore = fetchedRows.length > query.limit;
+    const rows = hasMore ? fetchedRows.slice(0, query.limit) : fetchedRows;
     const activeCountMap = new Map<string, number>();
 
     if (rows.length > 0) {
@@ -420,12 +445,19 @@ export const adminUserRepository = {
       activeSessionCount: activeCountMap.get(row.id) ?? 0,
     }));
 
+    const lastRow = rows[rows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeTimestampDescCursor(lastRow.createdAt, lastRow.id)
+        : null;
+
     return {
       admins,
       total,
       limit: query.limit,
-      offset: query.offset,
-      hasMore: query.offset + admins.length < total,
+      offset: hasCursor ? 0 : query.offset,
+      hasMore,
+      nextCursor,
     };
   },
 };

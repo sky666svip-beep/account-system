@@ -58,3 +58,111 @@ jobs:
           NEXT_PUBLIC_ADMIN_DEMO_MODE: "false"
           NEXT_TELEMETRY_DISABLED: "1"
         run: pnpm build
+
+  e2e:
+    name: Cross-App Playwright E2E
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: portal
+          POSTGRES_PASSWORD: ci_e2e_pg_strong_password_v3
+          POSTGRES_DB: account_portal_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U portal -d account_portal_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://portal:ci_e2e_pg_strong_password_v3@127.0.0.1:5432/account_portal_e2e
+      REDIS_URL: redis://127.0.0.1:6379
+      CACHE_KEY_PREFIX: cie2e
+      APP_BASE_URL: http://127.0.0.1:3000
+      JWT_SECRET: ci-e2e-portal-9f8e7d6c5b4a39281716151413121110aabbccdd
+      JWT_EXPIRES_IN: 24h
+      ADMIN_JWT_SECRET: ci-e2e-admin-1029384756abcdef0192837465fedcba99887766
+      ADMIN_JWT_EXPIRES_IN: 12h
+      WEBHOOK_ENCRYPTION_KEY: 4a5b6c7d8e9f0123456789abcdef0123456789abcdef0123456789abcdef0123
+      WEBHOOK_ALLOW_PRIVATE_URLS: "true"
+      WEBHOOK_DELIVERY_RETENTION_DAYS: "30"
+      METRICS_BEARER_TOKEN: ci-e2e-metrics-token-9a8b7c6d5e4f3210fedcba9876543210
+      COOKIE_SECURE: "false"
+      TRUST_PROXY: "false"
+      APP_DEMO_MODE: "false"
+      NEXT_PUBLIC_APP_DEMO_MODE: "false"
+      ADMIN_DEMO_MODE: "false"
+      NEXT_PUBLIC_ADMIN_DEMO_MODE: "false"
+      DEMO_USER_EMAIL: demo@example.com
+      DEMO_USER_PASSWORD: DemoPass123!
+      DEMO_USER_NAME: 演示用户
+      ADMIN_INIT_EMAIL: admin@example.com
+      ADMIN_INIT_PASSWORD: AdminPass123!
+      ADMIN_INIT_NAME: 系统超级管理员
+      E2E_PORTAL_URL: http://127.0.0.1:3000
+      E2E_ADMIN_URL: http://127.0.0.1:3001
+      E2E_USE_STANDALONE: "1"
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run database migrations and seed accounts
+        run: |
+          pnpm db:migrate
+          pnpm db:seed
+
+      - name: Build portal & admin standalone bundles for E2E
+        run: |
+          pnpm build
+          cp -r apps/portal/.next/static apps/portal/.next/standalone/apps/portal/.next/static
+          if [ -d apps/portal/public ]; then cp -r apps/portal/public apps/portal/.next/standalone/apps/portal/public; fi
+          cp -r apps/admin/.next/static apps/admin/.next/standalone/apps/admin/.next/static
+          if [ -d apps/admin/public ]; then cp -r apps/admin/public apps/admin/.next/standalone/apps/admin/public; fi
+
+      - name: Run cross-app Playwright E2E suite
+        env:
+          NODE_ENV: production
+        run: pnpm test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7

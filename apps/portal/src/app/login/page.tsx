@@ -10,6 +10,7 @@ import { loginSchema } from "@account-system/shared/validations";
 import { sanitizeRedirectPath } from "@account-system/shared/validations";
 import type { ApiResponse, LoginResult } from "@account-system/shared/types";
 import { AuthShell } from "@/components/auth/AuthShell";
+import { OAuthProvidersSection } from "@/components/auth/OAuthProvidersSection";
 import { PasswordInput } from "@/components/auth/PasswordInput";
 import {
   localizeFieldErrors,
@@ -35,6 +36,7 @@ function LoginPageContent() {
     () => sanitizeRedirectPath(searchParams.get("next")),
     [searchParams]
   );
+  const rawOAuthError = searchParams.get("oauth_error");
   const registerHref =
     redirectTarget !== "/dashboard"
       ? `/register?next=${encodeURIComponent(redirectTarget)}`
@@ -45,8 +47,16 @@ function LoginPageContent() {
   const [fieldErrors, setFieldErrors] = React.useState<FieldErrors>({});
   const [hasSubmitted, setHasSubmitted] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
+  const [dismissedOAuthError, setDismissedOAuthError] = React.useState(false);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
   const [demoFilled, setDemoFilled] = React.useState(false);
+
+  const oauthErrorMessage = React.useMemo(() => {
+    if (!rawOAuthError || dismissedOAuthError) return null;
+    return getLocalizedApiError(rawOAuthError, "", locale);
+  }, [rawOAuthError, dismissedOAuthError, locale]);
+
+  const activeErrorMessage = formError ?? oauthErrorMessage;
 
   const demoTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -89,6 +99,7 @@ function LoginPageContent() {
   const handleEmailChange = (value: string) => {
     setEmail(value);
     setFormError(null);
+    setDismissedOAuthError(true);
     if (hasSubmitted || fieldErrors.email) {
       const next = extractErrors(value, password);
       setFieldErrors((prev) => ({ ...prev, email: next.email }));
@@ -98,6 +109,7 @@ function LoginPageContent() {
   const handlePasswordChange = (value: string) => {
     setPassword(value);
     setFormError(null);
+    setDismissedOAuthError(true);
     if (hasSubmitted || fieldErrors.password) {
       const next = extractErrors(email, value);
       setFieldErrors((prev) => ({ ...prev, password: next.password }));
@@ -203,13 +215,13 @@ function LoginPageContent() {
       subtitle={t.auth.loginSubtitle}
       maxWidthClass="max-w-[420px]"
     >
-      {formError ? (
+      {activeErrorMessage ? (
         <div
           role="alert"
           className="mt-5 flex items-start gap-2.5 rounded-md border border-danger-border bg-danger-soft px-3.5 py-2.5 text-xs leading-relaxed text-danger-text"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{formError}</span>
+          <span>{activeErrorMessage}</span>
         </div>
       ) : null}
 
@@ -293,6 +305,11 @@ function LoginPageContent() {
           </Button>
         </div>
       </form>
+
+      <OAuthProvidersSection
+        redirectTarget={redirectTarget}
+        disabled={isSubmitting}
+      />
 
       <p className="mt-5 text-center text-xs text-ink-secondary">
         {t.auth.noAccountPrompt}{" "}

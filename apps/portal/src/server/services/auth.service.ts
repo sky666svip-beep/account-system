@@ -34,6 +34,7 @@ import {
   checkLoginRateLimit,
   checkRegisterRateLimit,
   checkResetPasswordRateLimit,
+  getCacheMode,
 } from "@account-system/shared/cache";
 import {
   db,
@@ -41,7 +42,9 @@ import {
   isUniqueConstraintError,
 } from "@account-system/shared/db";
 import { DomainServiceError, logger } from "@account-system/shared/http";
+import { recordAuthEventMetric } from "@account-system/shared/observability";
 import { formatZodFieldErrors } from "@account-system/shared/utils";
+import { hasUsablePassword } from "@/server/auth/oauth";
 import { sendVerificationEmail } from "@/server/mail/mailer";
 import { auditLogRepository } from "@/server/repositories/audit-log.repository";
 import { sessionRepository } from "@/server/repositories/session.repository";
@@ -50,6 +53,7 @@ import {
   userRepository,
   type CachedUserProfile,
 } from "@/server/repositories/user.repository";
+import { emitAccountWebhookEvent } from "@/server/services/event-emitter";
 
 /** 认证业务领域异常（继承统一 DomainServiceError，由路由边界自动映射为 ApiError） */
 export class AuthServiceError extends DomainServiceError {
@@ -330,6 +334,7 @@ export async function registerUser(
     email,
   });
   if (!rateLimit.allowed) {
+    recordAuthEventMetric("register", "failure");
     throw new AuthServiceError(
       429,
       "RATE_LIMITED",
@@ -339,6 +344,7 @@ export async function registerUser(
   }
 
   if (!isAllowedRegistrationEmail(email)) {
+    recordAuthEventMetric("register", "failure");
     const hint = getAllowedEmailDomainsHint();
     throw new AuthServiceError(
       400,
@@ -351,6 +357,7 @@ export async function registerUser(
 
   const existing = await userRepository.findByEmailForAuth(email);
   if (existing) {
+    recordAuthEventMetric("register", "failure");
     const message = "该邮箱已被注册，请直接登录或找回密码";
     throw new AuthServiceError(
       409,
@@ -367,6 +374,7 @@ export async function registerUser(
     code,
   });
   if (!otpResult.ok) {
+    recordAuthEventMetric("register", "failure");
     throw buildOtpVerifyError(otpResult);
   }
 
@@ -430,6 +438,14 @@ export async function registerUser(
     detail: "通过主流邮箱验证码完成新账户注册并自动登录",
   });
 
+  await emitAccountWebhookEvent("user.registered", {
+    userId: created.id,
+    email: created.email,
+    displayName: created.displayName,
+    method: "email",
+  });
+  recordAuthEventMetric("register", "success");
+
   return {
     user: toAccountProfile(created),
     token: signed.token,
@@ -469,6 +485,7 @@ export async function resetPassword(
 
   const rateLimit = await checkResetPasswordRateLimit({ ip, email });
   if (!rateLimit.allowed) {
+    recordAuthEventMetric("password_reset", "failure");
     throw new AuthServiceError(
       429,
       "RATE_LIMITED",
@@ -483,11 +500,13 @@ export async function resetPassword(
     code,
   });
   if (!otpResult.ok) {
+    recordAuthEventMetric("password_reset", "failure");
     throw buildOtpVerifyError(otpResult);
   }
 
   const user = await userRepository.findByEmailForAuth(email);
   if (!user) {
+    recordAuthEventMetric("password_reset", "failure");
     const message = "验证码无效或已过期，请重新获取";
     throw new AuthServiceError(400, "OTP_INVALID", message, undefined, {
       code: message,
@@ -495,6 +514,7 @@ export async function resetPassword(
   }
 
   if (user.status !== "active") {
+    recordAuthEventMetric("password_reset", "failure");
     throw new AuthServiceError(
       403,
       "ACCOUNT_DISABLED",
@@ -551,6 +571,14 @@ export async function resetPassword(
     detail: `通过邮箱验证码重置密码，会话版本升级至 v${updated.sessionVersion} 并强制下线全部设备`,
   });
 
+  await emitAccountWebhookEvent("user.password_reset", {
+    userId: user.id,
+    email: user.email,
+    sessionVersion: updated.sessionVersion,
+    revokedSessionCount: revokedSessions.length,
+  });
+  recordAuthEventMetric("password_reset", "success");
+
   return {
     reset: true,
     message: "密码重置成功，所有已登录设备已强制下线，请使用新密码重新登录",
@@ -579,6 +607,7 @@ export async function loginWithPassword(params: {
   });
 
   if (!rateLimit.allowed) {
+    recordAuthEventMetric("login", "failure");
     throw new AuthServiceError(
       429,
       "RATE_LIMITED",
@@ -590,6 +619,22 @@ export async function loginWithPassword(params: {
   const user = await userRepository.findByEmailForAuth(normalizedEmail);
   if (!user) {
     await verifyDummyPassword(params.password);
+    recordAuthEventMetric("login", "failure");
+    throw new AuthServiceError(401, "INVALID_CREDENTIALS", "邮箱或密码错误");
+  }
+
+  // 纯 OAuth 账户写入哨兵哈希 "!oauth-only"，严格拒绝明文密码登录并执行虚拟哈希对齐耗时
+  if (!hasUsablePassword(user.passwordHash)) {
+    await verifyDummyPassword(params.password);
+    await auditLogRepository.recordAuditLog({
+      userId: user.id,
+      eventType: "login_failed",
+      status: "failure",
+      ipAddress: params.ip,
+      userAgent: params.userAgent,
+      detail: "纯第三方登录账户未设置本地密码，已拒绝密码登录",
+    });
+    recordAuthEventMetric("login", "failure");
     throw new AuthServiceError(401, "INVALID_CREDENTIALS", "邮箱或密码错误");
   }
 
@@ -606,6 +651,7 @@ export async function loginWithPassword(params: {
       userAgent: params.userAgent,
       detail: "密码校验未通过",
     });
+    recordAuthEventMetric("login", "failure");
     throw new AuthServiceError(401, "INVALID_CREDENTIALS", "邮箱或密码错误");
   }
 
@@ -618,6 +664,7 @@ export async function loginWithPassword(params: {
       userAgent: params.userAgent,
       detail: "账户处于禁用状态，登录请求已拦截",
     });
+    recordAuthEventMetric("login", "failure");
     throw new AuthServiceError(
       403,
       "ACCOUNT_DISABLED",
@@ -666,6 +713,7 @@ export async function loginWithPassword(params: {
     userAgent: params.userAgent,
     detail: "通过邮箱与密码验证登录成功",
   });
+  recordAuthEventMetric("login", "success");
 
   return {
     user: toAccountProfile(updatedProfile),
@@ -721,6 +769,7 @@ export async function logoutSession(
       userAgent: context?.userAgent,
       detail: "主动退出当前设备会话",
     });
+    recordAuthEventMetric("logout", "success");
   } catch (error) {
     logger.warn(
       "auth.service",
@@ -743,7 +792,7 @@ export async function isTokenRevoked(jti: string): Promise<boolean> {
  * 服务端完整鉴权校验：
  * 1. 验证 HS256 JWT 签名、有效期与 aud="portal" 受众隔离
  * 2. 检查 Redis jti 登出/远程下线黑名单（Redis 异常时降级直连 DB 校验）
- * 3. 优先命中资料缓存；缓存未命中或 Redis 异常降级时通过单次 LEFT JOIN user_sessions 联查核验 revoked_at/expires_at（抗丢键）
+ * 3. 仅在跨进程共享的 Redis 缓存模式下命中/回填资料缓存；memory 模式下直走单次 LEFT JOIN 联查数据库，确保跨端禁用/强踢即时生效
  * 4. 校验账户启用状态与 sessionVersion，异步触发 5 分钟写削峰刷新活跃时间
  */
 export async function getAuthenticatedUser(
@@ -773,8 +822,11 @@ export async function getAuthenticatedUser(
     );
   }
 
+  // 进程内 memory 缓存无法在门户与管理后台独立进程间共享，鉴权路径仅在共享 Redis 模式下使用资料缓存
+  const useSharedProfileCache = redisHealthy && getCacheMode() === "redis";
+
   let profile: CachedUserProfile | null = null;
-  if (redisHealthy) {
+  if (useSharedProfileCache) {
     profile = await userRepository.findCachedProfileById(payload.sub);
   }
 
@@ -782,7 +834,7 @@ export async function getAuthenticatedUser(
     const record = await userRepository.findProfileWithSessionById(
       payload.sub,
       payload.jti,
-      { writeCache: redisHealthy }
+      { writeCache: useSharedProfileCache }
     );
     if (!record) {
       return null;

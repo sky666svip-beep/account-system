@@ -187,6 +187,8 @@ export async function getAdminSystemStatus(): Promise<AdminSystemStatus> {
       sessionRetentionDays: env.SESSION_RETENTION_DAYS,
       auditLogRetentionDays: env.AUDIT_LOG_RETENTION_DAYS,
       adminAuditLogRetentionDays: env.ADMIN_AUDIT_LOG_RETENTION_DAYS,
+      webhookDeliveryRetentionDays: env.WEBHOOK_DELIVERY_RETENTION_DAYS,
+      metricsEnabled: Boolean(env.METRICS_BEARER_TOKEN),
     },
   };
 }
@@ -249,7 +251,8 @@ export async function triggerAdminSystemCleanup(params: {
     result.deletedSessions +
     result.deletedAuditLogs +
     result.deletedAdminSessions +
-    result.deletedAdminAuditLogs;
+    result.deletedAdminAuditLogs +
+    result.deletedWebhookDeliveries;
 
   const truncatedHint = result.truncated
     ? `（已达单次批次上限 ${maxBatches} 批，仍有待清理残留可再次触发）`
@@ -263,7 +266,7 @@ export async function triggerAdminSystemCleanup(params: {
     status: "success",
     ipAddress: params.context?.ip,
     userAgent: params.context?.userAgent,
-    detail: `手动触发分批清理完成：用户会话 ${result.deletedSessions} 条，安全日志 ${result.deletedAuditLogs} 条，管理员会话 ${result.deletedAdminSessions} 条，管理日志 ${result.deletedAdminAuditLogs} 条${truncatedHint}`,
+    detail: `手动触发分批清理完成：用户会话 ${result.deletedSessions} 条，安全日志 ${result.deletedAuditLogs} 条，管理员会话 ${result.deletedAdminSessions} 条，管理日志 ${result.deletedAdminAuditLogs} 条，Webhook 投递 ${result.deletedWebhookDeliveries} 条${truncatedHint}`,
   });
 
   return {

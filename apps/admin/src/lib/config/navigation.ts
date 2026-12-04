@@ -6,6 +6,7 @@ import {
   ShieldAlert,
   UserCog,
   Users,
+  Webhook,
 } from "lucide-react";
 import type { AdminRole } from "@account-system/shared/types";
 import {
@@ -28,6 +29,7 @@ export type AdminNavLabelKey =
   | "auditLogs"
   | "admins"
   | "adminLogs"
+  | "webhooks"
   | "system"
   | "profile";
 
@@ -116,6 +118,13 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
     id: "system",
     sectionKey: "sectionSystem",
     items: [
+      {
+        id: "webhooks",
+        href: "/webhooks",
+        labelKey: "webhooks",
+        icon: Webhook,
+        permission: "webhooks:read",
+      },
       {
         id: "system",
         href: "/system",

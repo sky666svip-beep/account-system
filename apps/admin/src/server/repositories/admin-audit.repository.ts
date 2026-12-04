@@ -1,4 +1,4 @@
-import { and, desc, eq, ilike, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, ilike, ne, or, sql, type SQL } from "drizzle-orm";
 import { v7 as uuidv7 } from "uuid";
 import {
   db,
@@ -23,6 +23,11 @@ import {
   parseUserAgent,
   type AdminAuditLogQueryInput,
 } from "@account-system/shared/validations";
+import {
+  buildTimestampDescKeysetCondition,
+  decodeTimestampDescCursor,
+  encodeTimestampDescCursor,
+} from "@/server/repositories/keyset-helper";
 import { AdminServiceError } from "@/server/services/admin-error";
 
 const UUID_PATTERN =
@@ -90,10 +95,64 @@ function mapAdminAuditLogRow(row: {
   };
 }
 
+export type AdminAuditLogFilter = Pick<
+  AdminAuditLogQueryInput,
+  "search" | "adminId" | "action" | "targetType" | "status"
+>;
+
+function buildAdminAuditLogConditions(filter: AdminAuditLogFilter): {
+  conditions: SQL[];
+  needsAdminJoinForCount: boolean;
+} {
+  const conditions: SQL[] = [];
+  let needsAdminJoinForCount = false;
+
+  if (filter.adminId) {
+    conditions.push(eq(adminAuditLogs.adminId, filter.adminId));
+  }
+  if (filter.action) {
+    conditions.push(eq(adminAuditLogs.action, filter.action));
+  }
+  if (filter.targetType) {
+    conditions.push(eq(adminAuditLogs.targetType, filter.targetType));
+  }
+  if (filter.status !== "all") {
+    conditions.push(eq(adminAuditLogs.status, filter.status));
+  }
+  if (filter.search) {
+    const keyword = filter.search.trim();
+    if (UUID_PATTERN.test(keyword)) {
+      // 命中 UUID 直接走等值匹配，规避关联 admin_users 的多列 OR ILIKE 全表扫描
+      const normalizedUuid = keyword.toLowerCase();
+      conditions.push(
+        or(
+          eq(adminAuditLogs.id, normalizedUuid),
+          eq(adminAuditLogs.adminId, normalizedUuid),
+          eq(adminAuditLogs.targetId, normalizedUuid)
+        )!
+      );
+    } else {
+      needsAdminJoinForCount = true;
+      const pattern = `%${escapeLikePattern(keyword)}%`;
+      conditions.push(
+        or(
+          ilike(adminUsers.email, pattern),
+          ilike(adminUsers.displayName, pattern),
+          ilike(adminAuditLogs.targetId, pattern),
+          ilike(adminAuditLogs.ipAddress, pattern),
+          ilike(adminAuditLogs.detail, pattern)
+        )!
+      );
+    }
+  }
+
+  return { conditions, needsAdminJoinForCount };
+}
+
 /** 管理员操作审计日志数据访问层 */
 export const adminAuditRepository = {
   /** 写入单条管理员操作审计日志（支持内置与合规自定义业务 action/targetType，严禁包含密码等明文凭据） */
-  async recordAuditLog(params: RecordAdminAuditLogInput): Promise<void> {
+  async recordAuditLog(params: RecordAdminAuditLogInput): Promise<string> {
     const parsedAction = adminAuditActionSchema.safeParse(params.action);
     if (!parsedAction.success) {
       throw new AdminServiceError(
@@ -116,9 +175,10 @@ export const adminAuditRepository = {
 
     await ensureDatabaseReady();
     const { deviceLabel } = parseUserAgent(params.userAgent);
+    const id = uuidv7();
 
     await db.insert(adminAuditLogs).values({
-      id: uuidv7(),
+      id,
       adminId: params.adminId,
       action: parsedAction.data,
       targetType: parsedTargetType.data,
@@ -129,90 +189,129 @@ export const adminAuditRepository = {
       detail: truncate(params.detail?.trim() || "", 512),
       createdAt: new Date(),
     });
+
+    return id;
   },
 
-  /** 分页筛选查询管理员操作审计日志（支持 UUID 精确短路与无搜索去 LEFT JOIN COUNT） */
+  /** 分页筛选查询管理员操作审计日志（支持 Keyset 游标分页、UUID 精确短路与无搜索去 LEFT JOIN COUNT） */
   async listAuditLogs(
     query: AdminAuditLogQueryInput
   ): Promise<AdminAuditLogListResult> {
     await ensureDatabaseReady();
 
-    const conditions: SQL[] = [];
-    let needsAdminJoinForCount = false;
+    const { conditions, needsAdminJoinForCount } =
+      buildAdminAuditLogConditions(query);
+    const filterWhereClause =
+      conditions.length > 0 ? and(...conditions) : undefined;
+    const dataConditions = [...conditions];
+    const hasCursor = Boolean(query.cursor);
 
-    if (query.adminId) {
-      conditions.push(eq(adminAuditLogs.adminId, query.adminId));
-    }
-    if (query.action) {
-      conditions.push(eq(adminAuditLogs.action, query.action));
-    }
-    if (query.targetType) {
-      conditions.push(eq(adminAuditLogs.targetType, query.targetType));
-    }
-    if (query.status !== "all") {
-      conditions.push(eq(adminAuditLogs.status, query.status));
-    }
-    if (query.search) {
-      const keyword = query.search.trim();
-      if (UUID_PATTERN.test(keyword)) {
-        // 命中 UUID 直接走等值匹配，规避关联 admin_users 的多列 OR ILIKE 全表扫描
-        const normalizedUuid = keyword.toLowerCase();
-        conditions.push(
-          or(
-            eq(adminAuditLogs.id, normalizedUuid),
-            eq(adminAuditLogs.adminId, normalizedUuid),
-            eq(adminAuditLogs.targetId, normalizedUuid)
-          )!
-        );
-      } else {
-        needsAdminJoinForCount = true;
-        const pattern = `%${escapeLikePattern(keyword)}%`;
-        conditions.push(
-          or(
-            ilike(adminUsers.email, pattern),
-            ilike(adminUsers.displayName, pattern),
-            ilike(adminAuditLogs.targetId, pattern),
-            ilike(adminAuditLogs.ipAddress, pattern),
-            ilike(adminAuditLogs.detail, pattern)
-          )!
-        );
-      }
+    if (query.cursor) {
+      const decodedCursor = decodeTimestampDescCursor(query.cursor);
+      dataConditions.push(
+        buildTimestampDescKeysetCondition(
+          adminAuditLogs.createdAt,
+          adminAuditLogs.id,
+          decodedCursor
+        )
+      );
     }
 
-    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const dataWhereClause =
+      dataConditions.length > 0 ? and(...dataConditions) : undefined;
 
     const countQuery = needsAdminJoinForCount
       ? db
           .select({ count: sql<number>`count(*)::int` })
           .from(adminAuditLogs)
           .leftJoin(adminUsers, eq(adminAuditLogs.adminId, adminUsers.id))
-          .where(whereClause)
+          .where(filterWhereClause)
       : db
           .select({ count: sql<number>`count(*)::int` })
           .from(adminAuditLogs)
-          .where(whereClause);
+          .where(filterWhereClause);
 
-    const [countResult, rows] = await Promise.all([
+    const baseDataQuery = db
+      .select(ADMIN_AUDIT_LOG_SELECT)
+      .from(adminAuditLogs)
+      .leftJoin(adminUsers, eq(adminAuditLogs.adminId, adminUsers.id))
+      .where(dataWhereClause)
+      .orderBy(desc(adminAuditLogs.createdAt), desc(adminAuditLogs.id))
+      .limit(query.limit + 1);
+
+    const [countResult, fetchedRows] = await Promise.all([
       countQuery,
-      db
-        .select(ADMIN_AUDIT_LOG_SELECT)
-        .from(adminAuditLogs)
-        .leftJoin(adminUsers, eq(adminAuditLogs.adminId, adminUsers.id))
-        .where(whereClause)
-        .orderBy(desc(adminAuditLogs.createdAt), desc(adminAuditLogs.id))
-        .limit(query.limit)
-        .offset(query.offset),
+      hasCursor ? baseDataQuery : baseDataQuery.offset(query.offset),
     ]);
 
     const total = Number(countResult[0]?.count ?? 0);
+    const hasMore = fetchedRows.length > query.limit;
+    const rows = hasMore ? fetchedRows.slice(0, query.limit) : fetchedRows;
     const logs: AdminAuditLogItem[] = rows.map(mapAdminAuditLogRow);
+    const lastRow = rows[rows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeTimestampDescCursor(lastRow.createdAt, lastRow.id)
+        : null;
 
     return {
       logs,
       total,
       limit: query.limit,
-      offset: query.offset,
-      hasMore: query.offset + logs.length < total,
+      offset: hasCursor ? 0 : query.offset,
+      hasMore,
+      nextCursor,
+    };
+  },
+
+  /** 按游标分批读取管理员操作审计日志（无 COUNT(*)，专供流式导出） */
+  async listAuditLogsBatch(params: {
+    filter: AdminAuditLogFilter;
+    cursor: string | null;
+    limit: number;
+    excludeId?: string;
+  }): Promise<{
+    rows: AdminAuditLogItem[];
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
+    await ensureDatabaseReady();
+
+    const { conditions } = buildAdminAuditLogConditions(params.filter);
+    if (params.excludeId) {
+      conditions.push(ne(adminAuditLogs.id, params.excludeId));
+    }
+    if (params.cursor) {
+      const decodedCursor = decodeTimestampDescCursor(params.cursor);
+      conditions.push(
+        buildTimestampDescKeysetCondition(
+          adminAuditLogs.createdAt,
+          adminAuditLogs.id,
+          decodedCursor
+        )
+      );
+    }
+
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const fetchedRows = await db
+      .select(ADMIN_AUDIT_LOG_SELECT)
+      .from(adminAuditLogs)
+      .leftJoin(adminUsers, eq(adminAuditLogs.adminId, adminUsers.id))
+      .where(whereClause)
+      .orderBy(desc(adminAuditLogs.createdAt), desc(adminAuditLogs.id))
+      .limit(params.limit + 1);
+
+    const hasMore = fetchedRows.length > params.limit;
+    const pageRows = hasMore ? fetchedRows.slice(0, params.limit) : fetchedRows;
+    const lastRow = pageRows[pageRows.length - 1];
+
+    return {
+      rows: pageRows.map(mapAdminAuditLogRow),
+      hasMore,
+      nextCursor:
+        hasMore && lastRow
+          ? encodeTimestampDescCursor(lastRow.createdAt, lastRow.id)
+          : null,
     };
   },
 

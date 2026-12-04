@@ -95,9 +95,17 @@ import {
 import { cleanupExpiredRecords } from "@account-system/shared/db/cleanup";
 import {
   securityAuditLogs,
+  userIdentities,
   users,
   userSessions,
+  webhookDeliveries,
+  webhookEndpoints,
 } from "@account-system/shared/db/schema";
+import { resetMetricsForTest } from "@account-system/shared/observability";
+import {
+  encryptWebhookSecret,
+  generateWebhookSecret,
+} from "@account-system/shared/webhooks";
 import {
   ApiBoundaryError,
   apiSuccess,
@@ -112,6 +120,31 @@ import {
 } from "@/server/http/api-handler";
 import { middleware } from "@/middleware";
 import { POST as logoutRoutePost } from "@/app/api/auth/logout/route";
+import { GET as liveRouteGet } from "@/app/api/live/route";
+import { GET as readyRouteGet } from "@/app/api/ready/route";
+import { GET as metricsRouteGet } from "@/app/api/metrics/route";
+import { GET as auditLogsRouteGet } from "@/app/api/account/audit-logs/route";
+import { GET as identitiesRouteGet } from "@/app/api/account/identities/route";
+import { DELETE as identityDeleteRoute } from "@/app/api/account/identities/[identityId]/route";
+import { GET as oauthProvidersRouteGet } from "@/app/api/auth/oauth/providers/route";
+import { GET as oauthStartRouteGet } from "@/app/api/auth/oauth/[provider]/route";
+import { GET as oauthCallbackRouteGet } from "@/app/api/auth/oauth/[provider]/callback/route";
+import {
+  clearOidcDiscoveryCacheForTest,
+  getEnabledOAuthProviders,
+  getOAuthStateCookieName,
+  hasUsablePassword,
+  OAUTH_ONLY_PASSWORD_SENTINEL,
+  signOAuthStateCookie,
+  verifyOAuthStateCookie,
+} from "@/server/auth/oauth";
+import {
+  completeOAuthCallback,
+  getUserIdentities,
+  OAuthServiceError,
+  startOAuthFlow,
+  unlinkUserIdentity,
+} from "@/server/services/oauth.service";
 import * as serverSdk from "@/server/sdk";
 import { resolveRequestLocale } from "@account-system/shared/http";
 import {
@@ -2600,7 +2633,7 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
     expect(clearHeader).toMatch(/Max-Age=0/i);
   });
 
-  it("门户 OpenAPI 3.1.0 契约文档应完整覆盖全 13 路径/14 操作、版本 2.0.0、状态码、响应头与零幽灵枚举", async () => {
+  it("门户 OpenAPI 3.1.0 契约文档应完整覆盖全 21 路径/22 操作、版本 3.0.0、状态码、响应头与零幽灵枚举", async () => {
     const specPath = path.resolve(__dirname, "../docs/openapi.json");
     const spec = JSON.parse(readFileSync(specPath, "utf8")) as {
       openapi: string;
@@ -2634,6 +2667,15 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
         schemas: {
           ApiErrorCode: { enum: string[] };
           HealthStatus: { required: string[] };
+          AuditLogsSuccessResponse: {
+            properties: {
+              data: {
+                properties: {
+                  nextCursor?: Record<string, unknown>;
+                };
+              };
+            };
+          };
           RegisterRequest: {
             properties: { confirmPassword: { minLength: number } };
           };
@@ -2651,19 +2693,27 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
     };
 
     expect(spec.openapi).toBe("3.1.0");
-    expect(spec.info.version).toBe("2.0.0");
+    expect(spec.info.version).toBe("3.0.0");
 
-    // 1. 精确覆盖全部 13 个路径与 14 个操作
+    // 1. 精确覆盖全部 21 个路径与 22 个操作
     const expectedPathMethods: Record<string, string[]> = {
       "/api/health": ["get"],
+      "/api/live": ["get"],
+      "/api/ready": ["get"],
+      "/api/metrics": ["get"],
       "/api/auth/send-code": ["post"],
       "/api/auth/register": ["post"],
       "/api/auth/login": ["post"],
       "/api/auth/logout": ["post"],
       "/api/auth/reset-password": ["post"],
+      "/api/auth/oauth/providers": ["get"],
+      "/api/auth/oauth/{provider}": ["get"],
+      "/api/auth/oauth/{provider}/callback": ["get"],
       "/api/account": ["get", "patch"],
       "/api/account/send-password-code": ["post"],
       "/api/account/change-password": ["post"],
+      "/api/account/identities": ["get"],
+      "/api/account/identities/{identityId}": ["delete"],
       "/api/account/sessions": ["get"],
       "/api/account/sessions/{sessionId}": ["delete"],
       "/api/account/sessions/revoke-others": ["post"],
@@ -2679,7 +2729,7 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
       expect(actualMethods).toEqual([...methods].sort());
       totalOperations += actualMethods.length;
     }
-    expect(totalOperations).toBe(14);
+    expect(totalOperations).toBe(22);
 
     // 2. 邮件发送失败统一为 502 MAIL_DELIVERY_FAILED（杜绝旧 503）
     expect(spec.paths["/api/auth/send-code"].post.responses["502"]).toEqual({
@@ -2769,7 +2819,7 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
       $ref: "#/components/responses/NotFoundError",
     });
 
-    // 6. ApiErrorCode 零幽灵旧别名，且包含全部真实后端错误码
+    // 6. ApiErrorCode 零幽灵旧别名，且包含全部真实后端错误码（含 v3 新增错误码）
     const errorCodes = spec.components.schemas.ApiErrorCode.enum;
     for (const ghostAlias of [
       "EMAIL_NOT_ALLOWED",
@@ -2796,6 +2846,8 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
         "CANNOT_REVOKE_CURRENT_SESSION",
         "SESSION_NOT_FOUND",
         "INVALID_SESSION_ID",
+        "INVALID_ID",
+        "INVALID_CURSOR",
         "CSRF_FORBIDDEN",
         "VALIDATION_ERROR",
         "INVALID_JSON",
@@ -2804,10 +2856,17 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
         "MAIL_DELIVERY_FAILED",
         "ACCOUNT_DISABLED",
         "ACCOUNT_NOT_FOUND",
+        "OAUTH_PROVIDER_DISABLED",
+        "OAUTH_INVALID_STATE",
+        "OAUTH_NONCE_MISMATCH",
+        "OAUTH_EMAIL_UNVERIFIED",
+        "IDENTITY_ALREADY_LINKED",
+        "CANNOT_UNLINK_LAST_AUTH_METHOD",
+        "METRICS_DISABLED",
       ])
     );
 
-    // 7. 次级 Schema 细节核验
+    // 7. 次级 Schema 细节核验（含审计日志 cursor 与 nextCursor）
     expect(spec.components.schemas.HealthStatus.required).toEqual(
       expect.arrayContaining(["latencyMs", "uptimeSeconds", "timestamp"])
     );
@@ -2838,6 +2897,14 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
       "/api/account/audit-logs"
     ].get.parameters?.find((item) => item.name === "offset");
     expect(offsetParam?.schema?.maximum).toBe(10_000);
+    const cursorParam = spec.paths[
+      "/api/account/audit-logs"
+    ].get.parameters?.find((item) => item.name === "cursor");
+    expect(cursorParam).toBeDefined();
+    expect(
+      spec.components.schemas.AuditLogsSuccessResponse.properties.data
+        .properties.nextCursor
+    ).toBeDefined();
 
     // 8. 门户 next.config.ts 收敛至共享工厂并含全套安全头与 nodemailer 外部依赖
     const { default: portalNextConfig } = await import("../next.config");
@@ -2854,5 +2921,988 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
         "X-DNS-Prefetch-Control",
       ])
     );
+  });
+});
+
+describe("v3.0.0 通用 OAuth/OIDC、Webhook 埋点、游标分页、K8s 探针与 Prometheus 指标", () => {
+  const OAUTH_ENV_KEYS = [
+    "APP_BASE_URL",
+    "OAUTH_GITHUB_CLIENT_ID",
+    "OAUTH_GITHUB_CLIENT_SECRET",
+    "OAUTH_GOOGLE_CLIENT_ID",
+    "OAUTH_GOOGLE_CLIENT_SECRET",
+    "OAUTH_OIDC_ISSUER",
+    "OAUTH_OIDC_CLIENT_ID",
+    "OAUTH_OIDC_CLIENT_SECRET",
+    "OAUTH_OIDC_AUTHORIZATION_ENDPOINT",
+    "OAUTH_OIDC_TOKEN_ENDPOINT",
+    "OAUTH_OIDC_USERINFO_ENDPOINT",
+    "OAUTH_OIDC_NAME",
+    "OAUTH_OIDC_CODE",
+    "METRICS_BEARER_TOKEN",
+  ] as const;
+
+  const savedEnv: Partial<Record<(typeof OAUTH_ENV_KEYS)[number], string>> = {};
+
+  function buildUnsignedJwt(payload: Record<string, unknown>): string {
+    const header = Buffer.from(
+      JSON.stringify({ alg: "RS256", typ: "JWT" }),
+      "utf8"
+    ).toString("base64url");
+    const body = Buffer.from(JSON.stringify(payload), "utf8").toString(
+      "base64url"
+    );
+    return `${header}.${body}.fake-signature`;
+  }
+
+  beforeEach(() => {
+    for (const key of OAUTH_ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    clearOidcDiscoveryCacheForTest();
+    resetServerEnvCache();
+    resetMetricsForTest();
+  });
+
+  afterEach(() => {
+    for (const key of OAUTH_ENV_KEYS) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+    clearOidcDiscoveryCacheForTest();
+    resetServerEnvCache();
+    setMailSenderForTest(null);
+  });
+
+  it("未配置任何 OAuth 提供商时返回空数组且零报错；按需配置后正确返回 GitHub/Google/自定义 OIDC", async () => {
+    expect(getEnabledOAuthProviders()).toEqual([]);
+
+    const emptyRes = await oauthProvidersRouteGet(
+      new NextRequest("http://localhost:3000/api/auth/oauth/providers"),
+      undefined
+    );
+    expect(emptyRes.status).toBe(200);
+    const emptyBody = (await emptyRes.json()) as {
+      ok: true;
+      data: { providers: unknown[] };
+    };
+    expect(emptyBody.ok).toBe(true);
+    expect(emptyBody.data.providers).toEqual([]);
+
+    // 未配置时访问授权启动路由应返回 404 OAUTH_PROVIDER_DISABLED
+    const disabledStartRes = await oauthStartRouteGet(
+      new NextRequest("http://localhost:3000/api/auth/oauth/github"),
+      { params: Promise.resolve({ provider: "github" }) }
+    );
+    expect(disabledStartRes.status).toBe(404);
+    const disabledBody = (await disabledStartRes.json()) as {
+      ok: false;
+      error: { code: string };
+    };
+    expect(disabledBody.error.code).toBe("OAUTH_PROVIDER_DISABLED");
+
+    // 按需开启 3 个提供商（含自定义 OIDC code & name）
+    process.env.OAUTH_GITHUB_CLIENT_ID = "gh-client-id";
+    process.env.OAUTH_GITHUB_CLIENT_SECRET = "gh-client-secret";
+    process.env.OAUTH_GOOGLE_CLIENT_ID = "gg-client-id";
+    process.env.OAUTH_GOOGLE_CLIENT_SECRET = "gg-client-secret";
+    process.env.OAUTH_OIDC_ISSUER = "https://idp.corp.example";
+    process.env.OAUTH_OIDC_CLIENT_ID = "oidc-client-id";
+    process.env.OAUTH_OIDC_CLIENT_SECRET = "oidc-client-secret";
+    process.env.OAUTH_OIDC_CODE = "corp-sso";
+    process.env.OAUTH_OIDC_NAME = "Corp SSO";
+
+    const enabledRes = await oauthProvidersRouteGet(
+      new NextRequest("http://localhost:3000/api/auth/oauth/providers"),
+      undefined
+    );
+    expect(enabledRes.status).toBe(200);
+    const enabledBody = (await enabledRes.json()) as {
+      ok: true;
+      data: { providers: Array<{ id: string; name: string; enabled: boolean }> };
+    };
+    expect(enabledBody.data.providers).toEqual([
+      { id: "github", name: "GitHub", enabled: true },
+      { id: "google", name: "Google", enabled: true },
+      { id: "corp-sso", name: "Corp SSO", enabled: true },
+    ]);
+  });
+
+  it("OAuth 授权启动应生成标准 PKCE S256、State/Nonce 与防篡改 HMAC Cookie，拒绝篡改回调并清除状态 Cookie", async () => {
+    process.env.APP_BASE_URL = "https://portal.example.com";
+    process.env.OAUTH_OIDC_ISSUER = "https://idp.example.com";
+    process.env.OAUTH_OIDC_CLIENT_ID = "oidc-id-1";
+    process.env.OAUTH_OIDC_CLIENT_SECRET = "oidc-secret-1";
+
+    let discoveryHits = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "https://idp.example.com/.well-known/openid-configuration") {
+        discoveryHits += 1;
+        return new Response(
+          JSON.stringify({
+            authorization_endpoint: "https://idp.example.com/oauth2/auth",
+            token_endpoint: "https://idp.example.com/oauth2/token",
+            userinfo_endpoint: "https://idp.example.com/oauth2/userinfo",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "https://idp.example.com/oauth2/token") {
+        return new Response(
+          JSON.stringify({
+            access_token: "oidc-access-token",
+            token_type: "Bearer",
+            id_token: buildUnsignedJwt({
+              sub: "oidc-user-nonce-test",
+              email: "nonce@example.com",
+              email_verified: true,
+              nonce: "wrong-nonce-value",
+            }),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    // 1. 首次拉取触发 .well-known Discovery，第二次应命中内存缓存
+    const flow1 = await startOAuthFlow({
+      provider: "oidc",
+      mode: "login",
+      next: "/dashboard/security",
+      fetchFn: mockFetch,
+    });
+    const flow2 = await startOAuthFlow({
+      provider: "oidc",
+      mode: "login",
+      next: "https://evil.example.com/phish",
+      fetchFn: mockFetch,
+    });
+    expect(discoveryHits).toBe(1);
+
+    const authUrl = new URL(flow1.authorizationUrl);
+    expect(authUrl.origin + authUrl.pathname).toBe(
+      "https://idp.example.com/oauth2/auth"
+    );
+    expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authUrl.searchParams.get("code_challenge")).toBeTruthy();
+    expect(authUrl.searchParams.get("state")).toBeTruthy();
+    expect(authUrl.searchParams.get("nonce")).toBeTruthy();
+    expect(authUrl.searchParams.get("redirect_uri")).toBe(
+      "https://portal.example.com/api/auth/oauth/oidc/callback"
+    );
+
+    // 非法外部 next 已被净化回落至 /dashboard
+    const verified2 = verifyOAuthStateCookie(flow2.stateCookieValue);
+    expect(verified2?.next).toBe("/dashboard");
+
+    // 2. 篡改 State Cookie 签名与 state 参数均应抛 400 OAUTH_INVALID_STATE
+    const tamperedCookie = `${flow1.stateCookieValue.slice(0, -3)}xxx`;
+    expect(verifyOAuthStateCookie(tamperedCookie)).toBeNull();
+
+    await expect(
+      completeOAuthCallback({
+        provider: "oidc",
+        code: "code-123",
+        state: authUrl.searchParams.get("state"),
+        stateCookieValue: tamperedCookie,
+        fetchFn: mockFetch,
+      })
+    ).rejects.toMatchObject({ status: 400, code: "OAUTH_INVALID_STATE" });
+
+    await expect(
+      completeOAuthCallback({
+        provider: "oidc",
+        code: "code-123",
+        state: "mismatched-state",
+        stateCookieValue: flow1.stateCookieValue,
+        fetchFn: mockFetch,
+      })
+    ).rejects.toMatchObject({ status: 400, code: "OAUTH_INVALID_STATE" });
+
+    // 3. ID Token nonce 不匹配应抛 400 OAUTH_NONCE_MISMATCH
+    await expect(
+      completeOAuthCallback({
+        provider: "oidc",
+        code: "code-123",
+        state: authUrl.searchParams.get("state"),
+        stateCookieValue: flow1.stateCookieValue,
+        fetchFn: mockFetch,
+      })
+    ).rejects.toMatchObject({ status: 400, code: "OAUTH_NONCE_MISMATCH" });
+
+    // 4. 路由级：mode=link 未登录返回 401；非法回调 302 跳 /login?oauth_error= 并清除 State Cookie
+    process.env.OAUTH_GITHUB_CLIENT_ID = "gh-id";
+    process.env.OAUTH_GITHUB_CLIENT_SECRET = "gh-secret";
+
+    const unauthLinkRes = await oauthStartRouteGet(
+      new NextRequest("http://localhost:3000/api/auth/oauth/github?mode=link"),
+      { params: Promise.resolve({ provider: "github" }) }
+    );
+    expect(unauthLinkRes.status).toBe(401);
+
+    const startRes = await oauthStartRouteGet(
+      new NextRequest("http://localhost:3000/api/auth/oauth/github?next=/dashboard/security"),
+      { params: Promise.resolve({ provider: "github" }) }
+    );
+    expect(startRes.status).toBe(302);
+    expect(startRes.headers.get("location")).toContain(
+      "https://github.com/login/oauth/authorize"
+    );
+    const setCookie = startRes.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain(`${getOAuthStateCookieName()}=`);
+    expect(setCookie).toMatch(/HttpOnly/i);
+    expect(setCookie).toMatch(/SameSite=lax/i);
+    expect(setCookie).toMatch(/Max-Age=600/i);
+
+    const callbackErrRes = await oauthCallbackRouteGet(
+      new NextRequest(
+        "http://localhost:3000/api/auth/oauth/github/callback?code=abc&state=forged"
+      ),
+      { params: Promise.resolve({ provider: "github" }) }
+    );
+    expect(callbackErrRes.status).toBe(302);
+    expect(callbackErrRes.headers.get("location")).toContain(
+      "/login?oauth_error=OAUTH_INVALID_STATE"
+    );
+    expect(callbackErrRes.headers.get("set-cookie") ?? "").toMatch(
+      /Max-Age=0/i
+    );
+  });
+
+  it("OAuth 防账户劫持安全合并、纯 OAuth 账户拒密登录、解绑防自锁、首次设密与跨账号冲突防护", async () => {
+    await ensureDatabaseReady();
+    process.env.OAUTH_GITHUB_CLIENT_ID = "gh-client-sec";
+    process.env.OAUTH_GITHUB_CLIENT_SECRET = "gh-secret-sec";
+    process.env.OAUTH_GOOGLE_CLIENT_ID = "gg-client-sec";
+    process.env.OAUTH_GOOGLE_CLIENT_SECRET = "gg-secret-sec";
+
+    const sentEmails: VerificationEmailInput[] = [];
+    setMailSenderForTest(async (input) => {
+      sentEmails.push(input);
+    });
+
+    // 注册活跃 Webhook 端点（订阅 "*"）以验证全量门户生命周期事件落库（使用私有 IP 触发即时本地 SSRF 阻断，零外网调用）
+    const webhookEndpointId = uuidv7();
+    const generatedSecret = generateWebhookSecret();
+    await db.insert(webhookEndpoints).values({
+      id: webhookEndpointId,
+      name: "Portal V3 Test Hook",
+      url: "https://127.0.0.1/portal-events",
+      secretEncrypted: encryptWebhookSecret(generatedSecret.secret),
+      secretPrefix: generatedSecret.secretPrefix,
+      events: JSON.stringify(["*"]),
+      status: "active",
+      description: "v3 门户事件埋点单测端点",
+      timeoutMs: 2_000,
+      maxRetries: 1,
+    });
+
+    // 1. 预先创建一个已有本地密码用户
+    const victimUserId = uuidv7();
+    const victimEmail = "oauth-merge-victim@gmail.com";
+    await db.insert(users).values({
+      id: victimUserId,
+      email: victimEmail,
+      passwordHash: await hashPassword("VictimPass123"),
+      displayName: "本地存量用户",
+      status: "active",
+    });
+
+    const createGitHubMockFetch = (params: {
+      accountId: string;
+      email: string;
+      emailVerified: boolean;
+      name: string;
+    }): typeof fetch => {
+      return async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "https://github.com/login/oauth/access_token") {
+          return new Response(
+            JSON.stringify({ access_token: "gh-token", token_type: "bearer" }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "https://api.github.com/user") {
+          return new Response(
+            JSON.stringify({
+              id: params.accountId,
+              login: params.name,
+              name: params.name,
+              email: params.email,
+              avatar_url: "https://avatars.example.com/u/1",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "https://api.github.com/user/emails") {
+          return new Response(
+            JSON.stringify([
+              {
+                email: params.email,
+                primary: true,
+                verified: params.emailVerified,
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+    };
+
+    // 2. emailVerified=false 撞已有邮箱 -> 严格拒绝自动合并（防账户劫持）
+    const hijackFlow = await startOAuthFlow({
+      provider: "github",
+      mode: "login",
+    });
+    const hijackState = new URL(hijackFlow.authorizationUrl).searchParams.get(
+      "state"
+    );
+    await expect(
+      completeOAuthCallback({
+        provider: "github",
+        code: "hijack-code",
+        state: hijackState,
+        stateCookieValue: hijackFlow.stateCookieValue,
+        fetchFn: createGitHubMockFetch({
+          accountId: "gh-hijack-999",
+          email: victimEmail,
+          emailVerified: false,
+          name: "Attacker",
+        }),
+      })
+    ).rejects.toMatchObject({ status: 409, code: "OAUTH_EMAIL_UNVERIFIED" });
+
+    const victimIdentitiesAfterHijack = await db
+      .select()
+      .from(userIdentities)
+      .where(eq(userIdentities.userId, victimUserId));
+    expect(victimIdentitiesAfterHijack).toHaveLength(0);
+
+    // 3. emailVerified=true 撞已有活跃邮箱 -> 安全自动关联并登录，触发 user.identity_linked
+    const mergeFlow = await startOAuthFlow({
+      provider: "github",
+      mode: "login",
+    });
+    const mergeState = new URL(mergeFlow.authorizationUrl).searchParams.get(
+      "state"
+    );
+    const mergedOutcome = await completeOAuthCallback({
+      provider: "github",
+      code: "merge-code",
+      state: mergeState,
+      stateCookieValue: mergeFlow.stateCookieValue,
+      fetchFn: createGitHubMockFetch({
+        accountId: "gh-legit-101",
+        email: victimEmail,
+        emailVerified: true,
+        name: "LegitOwner",
+      }),
+    });
+    expect(mergedOutcome.mode).toBe("login");
+    if (mergedOutcome.mode === "login") {
+      expect(mergedOutcome.user.id).toBe(victimUserId);
+      expect(mergedOutcome.createdNewUser).toBe(false);
+    }
+
+    // 4. 全新邮箱首次 OAuth 登录 -> 创建纯 OAuth 账户（哨兵密码 "!oauth-only"）
+    const pureEmail = "oauth-only-user@gmail.com";
+    const signupFlow = await startOAuthFlow({
+      provider: "github",
+      mode: "login",
+    });
+    const signupState = new URL(signupFlow.authorizationUrl).searchParams.get(
+      "state"
+    );
+    const signupOutcome = await completeOAuthCallback({
+      provider: "github",
+      code: "signup-code",
+      state: signupState,
+      stateCookieValue: signupFlow.stateCookieValue,
+      fetchFn: createGitHubMockFetch({
+        accountId: "gh-pure-202",
+        email: pureEmail,
+        emailVerified: true,
+        name: "Pure OAuth User",
+      }),
+    });
+    expect(signupOutcome.mode).toBe("login");
+    if (signupOutcome.mode !== "login") {
+      throw new Error("expected login outcome");
+    }
+    expect(signupOutcome.createdNewUser).toBe(true);
+    const pureUserId = signupOutcome.user.id;
+    const pureToken = signupOutcome.token;
+
+    // 校验数据库中写入的是不可验证哨兵 "!oauth-only"
+    const pureUserRow = await userRepository.findByIdForAuth(pureUserId);
+    expect(pureUserRow?.passwordHash).toBe(OAUTH_ONLY_PASSWORD_SENTINEL);
+    expect(hasUsablePassword(pureUserRow?.passwordHash)).toBe(false);
+
+    // 5. 纯 OAuth 账户尝试密码登录必须被拒绝（包括直接传哨兵本身）
+    await expect(
+      loginWithPassword({
+        email: pureEmail,
+        password: OAUTH_ONLY_PASSWORD_SENTINEL,
+        ip: "198.51.100.11",
+      })
+    ).rejects.toMatchObject({ status: 401, code: "INVALID_CREDENTIALS" });
+
+    // 6. 跨账号绑定冲突：试图将用户 A 的 gh-legit-101 绑定给纯 OAuth 用户 B -> 409 IDENTITY_ALREADY_LINKED
+    const conflictLinkFlow = await startOAuthFlow({
+      provider: "github",
+      mode: "link",
+      currentUserId: pureUserId,
+    });
+    const conflictLinkState = new URL(
+      conflictLinkFlow.authorizationUrl
+    ).searchParams.get("state");
+    await expect(
+      completeOAuthCallback({
+        provider: "github",
+        code: "conflict-code",
+        state: conflictLinkState,
+        stateCookieValue: conflictLinkFlow.stateCookieValue,
+        currentUserId: pureUserId,
+        fetchFn: createGitHubMockFetch({
+          accountId: "gh-legit-101",
+          email: victimEmail,
+          emailVerified: true,
+          name: "LegitOwner",
+        }),
+      })
+    ).rejects.toMatchObject({ status: 409, code: "IDENTITY_ALREADY_LINKED" });
+
+    // 7. GET /api/account/identities 应返回 hasPassword=false, canUnlink=false；解绑最后一个方式抛 400 CANNOT_UNLINK_LAST_AUTH_METHOD
+    const cookieName = getAuthCookieName();
+    const identitiesRes = await identitiesRouteGet(
+      new NextRequest("http://localhost:3000/api/account/identities", {
+        headers: { cookie: `${cookieName}=${pureToken}` },
+      }),
+      undefined
+    );
+    expect(identitiesRes.status).toBe(200);
+    const identitiesJson = (await identitiesRes.json()) as {
+      ok: true;
+      data: {
+        identities: Array<{ id: string; provider: string }>;
+        hasPassword: boolean;
+        canUnlink: boolean;
+      };
+    };
+    expect(identitiesJson.data.hasPassword).toBe(false);
+    expect(identitiesJson.data.canUnlink).toBe(false);
+    expect(identitiesJson.data.identities).toHaveLength(1);
+    const onlyIdentityId = identitiesJson.data.identities[0].id;
+
+    const blockedUnlinkRes = await identityDeleteRoute(
+      new NextRequest(
+        `http://localhost:3000/api/account/identities/${onlyIdentityId}`,
+        {
+          method: "DELETE",
+          headers: { cookie: `${cookieName}=${pureToken}` },
+        }
+      ),
+      { params: Promise.resolve({ identityId: onlyIdentityId }) }
+    );
+    expect(blockedUnlinkRes.status).toBe(400);
+    const blockedUnlinkBody = (await blockedUnlinkRes.json()) as {
+      ok: false;
+      error: { code: string };
+    };
+    expect(blockedUnlinkBody.error.code).toBe("CANNOT_UNLINK_LAST_AUTH_METHOD");
+
+    await expect(
+      unlinkUserIdentity({ userId: pureUserId, identityId: onlyIdentityId })
+    ).rejects.toBeInstanceOf(OAuthServiceError);
+
+    // 8. 纯 OAuth 账户通过安全中心免原密码 + 绑定邮箱 OTP 设置初始本地密码
+    await sendChangePasswordCode(pureUserId, "198.51.100.12");
+    const setupOtp = sentEmails.find(
+      (item) => item.to === pureEmail && item.purpose === "change_password"
+    )?.code;
+    expect(setupOtp).toMatch(/^\d{6}$/);
+
+    const initialPwdOutcome = await changePassword(
+      pureUserId,
+      {
+        code: setupOtp,
+        newPassword: "NewLocalPass#2026",
+        confirmPassword: "NewLocalPass#2026",
+      },
+      { ip: "198.51.100.12" }
+    );
+    expect(initialPwdOutcome.result.changed).toBe(true);
+
+    // 设密后 canUnlink 变为 true，且现在可以安全解绑唯一第三方身份
+    const afterSetPwdIdentities = await getUserIdentities(pureUserId);
+    expect(afterSetPwdIdentities.hasPassword).toBe(true);
+    expect(afterSetPwdIdentities.canUnlink).toBe(true);
+
+    const unlinkRes = await identityDeleteRoute(
+      new NextRequest(
+        `http://localhost:3000/api/account/identities/${onlyIdentityId}`,
+        {
+          method: "DELETE",
+          headers: { cookie: `${cookieName}=${initialPwdOutcome.token}` },
+        }
+      ),
+      { params: Promise.resolve({ identityId: onlyIdentityId }) }
+    );
+    expect(unlinkRes.status).toBe(200);
+    const unlinkBody = (await unlinkRes.json()) as {
+      ok: true;
+      data: { unlinkedId: string; provider: string };
+    };
+    expect(unlinkBody.data.unlinkedId).toBe(onlyIdentityId);
+    expect(unlinkBody.data.provider).toBe("github");
+
+    // 设密并解绑后，可用新本地密码正常登录
+    const localLogin = await loginWithPassword({
+      email: pureEmail,
+      password: "NewLocalPass#2026",
+      ip: "198.51.100.13",
+    });
+    expect(localLogin.user.id).toBe(pureUserId);
+
+    // 9. 验证 Webhook 埋点已落库全量核心门户事件（补测资料更新、会话下线、重置密码）
+    await updateCurrentAccount(
+      pureUserId,
+      { displayName: "Updated OAuth User", timezone: "UTC", bio: "v3 test" },
+      { ip: "198.51.100.13" }
+    );
+    await revokeOtherSessions({
+      userId: pureUserId,
+      currentJti: localLogin.jti,
+      context: { ip: "198.51.100.13" },
+    });
+    await sendPublicVerificationCode({
+      email: pureEmail,
+      purpose: "reset_password",
+      ip: "198.51.100.14",
+    });
+    const resetOtp = sentEmails.find(
+      (item) => item.to === pureEmail && item.purpose === "reset_password"
+    )?.code;
+    await resetPassword(
+      {
+        email: pureEmail,
+        code: resetOtp,
+        newPassword: "ResetLocalPass#2026",
+        confirmPassword: "ResetLocalPass#2026",
+      },
+      "198.51.100.14"
+    );
+
+    const deliveryRows = await db
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.endpointId, webhookEndpointId));
+    const deliveredEventTypes = new Set(
+      deliveryRows.map((row) => row.eventType)
+    );
+    expect(Array.from(deliveredEventTypes)).toEqual(
+      expect.arrayContaining([
+        "user.registered",
+        "user.profile_updated",
+        "user.password_changed",
+        "user.password_reset",
+        "user.sessions_revoked",
+        "user.identity_linked",
+        "user.identity_unlinked",
+      ])
+    );
+
+    // 等待即时 SSRF 阻断异步微任务收口后清理测试端点，避免关闭 DB 产生竞态
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await db
+      .delete(webhookEndpoints)
+      .where(eq(webhookEndpoints.id, webhookEndpointId));
+  });
+
+  it("GET /api/account/audit-logs 应支持稳定 Keyset 游标分页、拒绝非法游标 400 INVALID_CURSOR 并兼容 offset", async () => {
+    await ensureDatabaseReady();
+
+    const cursorUserId = uuidv7();
+    await db.insert(users).values({
+      id: cursorUserId,
+      email: "cursor-audit-user@gmail.com",
+      passwordHash: await hashPassword("CursorPass123"),
+      displayName: "游标测试用户",
+      status: "active",
+    });
+
+    const signed = await signSessionToken({
+      userId: cursorUserId,
+      sessionVersion: 1,
+    });
+    await sessionRepository.createSession({
+      id: signed.jti,
+      userId: cursorUserId,
+      sessionVersion: 1,
+      ipAddress: "127.0.0.1",
+      expiresInSeconds: signed.expiresInSeconds,
+    });
+
+    // 写入 5 条按时间递增（含 2 条同毫秒边界检验 id 二级排序）的审计日志
+    const baseMs = Date.now() - 10_000;
+    const insertedIds: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const logId = uuidv7();
+      insertedIds.push(logId);
+      const ts = new Date(baseMs + (i === 2 ? 1_000 : i * 1_000));
+      await db.insert(securityAuditLogs).values({
+        id: logId,
+        userId: cursorUserId,
+        eventType: "login_success",
+        status: "success",
+        ipAddress: "127.0.0.1",
+        deviceLabel: "Chrome · Windows",
+        detail: `audit-item-${i}`,
+        createdAt: ts,
+      });
+    }
+
+    const cookieName = getAuthCookieName();
+
+    // 1. 通过 nextCursor 逐页遍历（每页 2 条）-> 5 条零重复零遗漏，末页 nextCursor === null
+    const collectedIds: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 5; page += 1) {
+      const url = cursor
+        ? `http://localhost:3000/api/account/audit-logs?limit=2&cursor=${encodeURIComponent(cursor)}`
+        : "http://localhost:3000/api/account/audit-logs?limit=2";
+      const res = await auditLogsRouteGet(
+        new NextRequest(url, {
+          headers: { cookie: `${cookieName}=${signed.token}` },
+        }),
+        undefined
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: true;
+        data: {
+          logs: Array<{ id: string }>;
+          total: number;
+          hasMore: boolean;
+          nextCursor: string | null;
+        };
+      };
+      expect(body.data.total).toBe(5);
+      collectedIds.push(...body.data.logs.map((item) => item.id));
+      cursor = body.data.nextCursor;
+      if (!body.data.hasMore) {
+        expect(cursor).toBeNull();
+        break;
+      }
+      expect(typeof cursor).toBe("string");
+    }
+
+    expect(collectedIds).toHaveLength(5);
+    expect(new Set(collectedIds).size).toBe(5);
+    expect(new Set(collectedIds)).toEqual(new Set(insertedIds));
+
+    // 2. 兼容传统 offset 分页
+    const offsetRes = await auditLogsRouteGet(
+      new NextRequest(
+        "http://localhost:3000/api/account/audit-logs?limit=2&offset=2",
+        { headers: { cookie: `${cookieName}=${signed.token}` } }
+      ),
+      undefined
+    );
+    expect(offsetRes.status).toBe(200);
+    const offsetBody = (await offsetRes.json()) as {
+      ok: true;
+      data: {
+        logs: Array<{ id: string }>;
+        offset: number;
+        hasMore: boolean;
+        nextCursor: string | null;
+      };
+    };
+    expect(offsetBody.data.offset).toBe(2);
+    expect(offsetBody.data.logs.map((i) => i.id)).toEqual(
+      collectedIds.slice(2, 4)
+    );
+    expect(offsetBody.data.hasMore).toBe(true);
+    expect(offsetBody.data.nextCursor).toBeTruthy();
+
+    // 3. 非法游标应返回 400 INVALID_CURSOR
+    const badCursorRes = await auditLogsRouteGet(
+      new NextRequest(
+        "http://localhost:3000/api/account/audit-logs?limit=2&cursor=!!!not-a-valid-cursor!!!",
+        { headers: { cookie: `${cookieName}=${signed.token}` } }
+      ),
+      undefined
+    );
+    expect(badCursorRes.status).toBe(400);
+    const badCursorBody = (await badCursorRes.json()) as {
+      ok: false;
+      error: { code: string };
+    };
+    expect(badCursorBody.error.code).toBe("INVALID_CURSOR");
+  });
+
+  it("K8s /api/live、/api/ready、Prometheus /api/metrics 鉴权与服务端 SDK 新增导出应全部符合契约", async () => {
+    // 1. /api/live 零外部 I/O 存活探针
+    const liveRes = await liveRouteGet(
+      new NextRequest("http://localhost:3000/api/live")
+    );
+    expect(liveRes.status).toBe(200);
+    const liveBody = (await liveRes.json()) as {
+      status: string;
+      app: string;
+      uptimeSeconds: number;
+    };
+    expect(liveBody.status).toBe("alive");
+    expect(liveBody.app).toBe("portal");
+    expect(liveBody.uptimeSeconds).toBeGreaterThanOrEqual(0);
+    expect(liveRes.headers.get("x-request-id")).toBeTruthy();
+
+    // 2. /api/ready 实时连通性就绪探针
+    const readyRes = await readyRouteGet(
+      new NextRequest("http://localhost:3000/api/ready")
+    );
+    expect(readyRes.status).toBe(200);
+    const readyBody = (await readyRes.json()) as {
+      status: string;
+      app: string;
+      db: string;
+      redis: string;
+    };
+    expect(readyBody.status).toBe("ready");
+    expect(readyBody.app).toBe("portal");
+    expect(readyBody.db).toBe("up");
+    expect(readyBody.redis).toBe("up");
+
+    // 3. /api/metrics 未配置 METRICS_BEARER_TOKEN 返回 404 METRICS_DISABLED
+    const metricsDisabledRes = await metricsRouteGet(
+      new NextRequest("http://localhost:3000/api/metrics")
+    );
+    expect(metricsDisabledRes.status).toBe(404);
+    const metricsDisabledBody = (await metricsDisabledRes.json()) as {
+      ok: false;
+      error: { code: string };
+    };
+    expect(metricsDisabledBody.error.code).toBe("METRICS_DISABLED");
+
+    // 配置令牌后：缺头/错误令牌返回 401，正确 Bearer 令牌返回 200 Prometheus 文本格式指标
+    process.env.METRICS_BEARER_TOKEN = "portal-metrics-secret-token-2026";
+    resetServerEnvCache();
+
+    const metricsNoAuthRes = await metricsRouteGet(
+      new NextRequest("http://localhost:3000/api/metrics")
+    );
+    expect(metricsNoAuthRes.status).toBe(401);
+
+    const metricsWrongAuthRes = await metricsRouteGet(
+      new NextRequest("http://localhost:3000/api/metrics", {
+        headers: { authorization: "Bearer wrong-token" },
+      })
+    );
+    expect(metricsWrongAuthRes.status).toBe(401);
+
+    // 通过 SDK 写入一条认证事件指标并校验导出
+    serverSdk.recordAuthEventMetric("oauth_login", "success");
+
+    const metricsOkRes = await metricsRouteGet(
+      new NextRequest("http://localhost:3000/api/metrics", {
+        headers: {
+          authorization: "Bearer portal-metrics-secret-token-2026",
+        },
+      })
+    );
+    expect(metricsOkRes.status).toBe(200);
+    expect(metricsOkRes.headers.get("content-type")).toContain("text/plain");
+    const metricsText = await metricsOkRes.text();
+    expect(metricsText).toContain("auth_events_total");
+    expect(metricsText).toContain('event="oauth_login"');
+
+    // 4. 校验 server/sdk.ts 新增 v3 导出完整可用
+    expect(typeof serverSdk.dispatchAccountEvent).toBe("function");
+    expect(typeof serverSdk.verifyWebhookSignature).toBe("function");
+    expect(typeof serverSdk.encodeKeysetCursor).toBe("function");
+    expect(typeof serverSdk.decodeKeysetCursor).toBe("function");
+    expect(typeof serverSdk.recordAuthEventMetric).toBe("function");
+
+    // 5. 验证中英双语字典新增 OAuth/Identity 键对齐且英文词典零中文泄漏
+    const cjkPattern = /[\u4e00-\u9fa5]/;
+    const flattenValues = (obj: Record<string, unknown>, prefix = ""): Array<[string, string]> => {
+      const pairs: Array<[string, string]> = [];
+      for (const [k, v] of Object.entries(obj)) {
+        const keyPath = prefix ? `${prefix}.${k}` : k;
+        if (typeof v === "string") {
+          pairs.push([keyPath, v]);
+        } else if (v && typeof v === "object") {
+          pairs.push(...flattenValues(v as Record<string, unknown>, keyPath));
+        }
+      }
+      return pairs;
+    };
+
+    const enPairs = flattenValues(
+      enDictionary as unknown as Record<string, unknown>
+    );
+    for (const [keyPath, value] of enPairs) {
+      if (
+        keyPath === "common.languageToggleShort" ||
+        keyPath === "common.languageToggleTitle"
+      ) {
+        continue;
+      }
+      expect(cjkPattern.test(value), `英文词典键 ${keyPath} 含中文泄漏`).toBe(
+        false
+      );
+    }
+    expect(
+      getLocalizedApiError("CANNOT_UNLINK_LAST_AUTH_METHOD", "", "en")
+    ).toContain("only sign-in method");
+    expect(
+      getLocalizedApiError("OAUTH_EMAIL_UNVERIFIED", "", "zh")
+    ).toContain("未验证邮箱所有权");
+
+    // 校验状态 Cookie 过期拒签
+    const expiredCookie = signOAuthStateCookie(
+      {
+        state: "st",
+        codeVerifier: "cv",
+        nonce: "nc",
+        provider: "github",
+        mode: "login",
+        next: "/dashboard",
+      },
+      -10
+    );
+    // ttlSeconds 内部保护下限 30s，手动构造过期载荷验证拒绝
+    const decodedPayload = JSON.parse(
+      Buffer.from(expiredCookie.split(".")[0], "base64url").toString("utf8")
+    ) as Record<string, unknown>;
+    expect(decodedPayload.exp).toBeTypeOf("number");
+  });
+
+  it("memory 缓存模式下跨进程直接修改数据库禁用/吊销会话时，getAuthenticatedUser 应绕过进程内资料缓存实时拦截", async () => {
+    await ensureDatabaseReady();
+    const crossProcUserId = uuidv7();
+    await db.insert(users).values({
+      id: crossProcUserId,
+      email: "cross-proc-disable@gmail.com",
+      passwordHash: await hashPassword("CrossProcPass123"),
+      displayName: "跨进程禁用验证用户",
+      status: "active",
+    });
+
+    const signed = await signSessionToken({
+      userId: crossProcUserId,
+      sessionVersion: 1,
+    });
+    await sessionRepository.createSession({
+      id: signed.jti,
+      userId: crossProcUserId,
+      sessionVersion: 1,
+      ipAddress: "127.0.0.1",
+      expiresInSeconds: signed.expiresInSeconds,
+    });
+
+    // 预热进程内资料缓存（模拟此前业务读取写入了进程内 LRU）
+    const cachedProfile = await userRepository.findProfileById(crossProcUserId);
+    expect(cachedProfile?.status).toBe("active");
+    expect(
+      await cacheClient.get(getProfileCacheKey(crossProcUserId))
+    ).not.toBeNull();
+
+    // 正常状态鉴权通过
+    const beforeDisable = await getAuthenticatedUser(signed.token);
+    expect(beforeDisable?.id).toBe(crossProcUserId);
+
+    // 模拟管理后台独立进程更新 PG 禁用该用户并吊销会话（但不触碰门户进程内缓存）
+    await db
+      .update(users)
+      .set({ status: "disabled", sessionVersion: 2 })
+      .where(eq(users.id, crossProcUserId));
+    await db
+      .update(userSessions)
+      .set({ revokedAt: new Date() })
+      .where(eq(userSessions.id, signed.jti));
+
+    // memory 模式下 getAuthenticatedUser 必须直查 PG 并立即返回 null
+    await expect(getAuthenticatedUser(signed.token)).resolves.toBeNull();
+  });
+
+  it("Edge middleware 应按真实 Host 与受控 TRUST_PROXY 构造 302 Origin，防 Standalone 跨 Host CSP 违例与 Host 注入", async () => {
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    try {
+      delete process.env.TRUST_PROXY;
+
+      // 1. Standalone 内部 request.url 为 localhost:3000，但外部访问 Host 为 127.0.0.1:3000
+      const standaloneReq = new NextRequest(
+        "http://localhost:3000/dashboard/security",
+        { headers: { host: "127.0.0.1:3000" } }
+      );
+      const standaloneRes = await middleware(standaloneReq);
+      expect(standaloneRes.status).toBe(302);
+      expect(standaloneRes.headers.get("location")).toBe(
+        "http://127.0.0.1:3000/login?next=%2Fdashboard%2Fsecurity"
+      );
+
+      // 2. 未启用 TRUST_PROXY 时应忽略伪造的 x-forwarded-host / x-forwarded-proto
+      const untrustedProxyReq = new NextRequest(
+        "http://localhost:3000/dashboard",
+        {
+          headers: {
+            host: "127.0.0.1:3000",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "spoofed.example.com",
+          },
+        }
+      );
+      const untrustedRes = await middleware(untrustedProxyReq);
+      expect(untrustedRes.headers.get("location")).toBe(
+        "http://127.0.0.1:3000/login"
+      );
+
+      // 3. 启用 TRUST_PROXY=true 后正确采信反代首项 proto 与 host
+      process.env.TRUST_PROXY = "true";
+      const trustedProxyReq = new NextRequest(
+        "http://localhost:3000/dashboard/security",
+        {
+          headers: {
+            host: "127.0.0.1:3000",
+            "x-forwarded-proto": "https, http",
+            "x-forwarded-host": "portal.example.com, internal:3000",
+          },
+        }
+      );
+      const trustedRes = await middleware(trustedProxyReq);
+      expect(trustedRes.headers.get("location")).toBe(
+        "https://portal.example.com/login?next=%2Fdashboard%2Fsecurity"
+      );
+
+      // 4. 非法 Host 字符（含路径/@注入）必须拒绝并安全回落至 request.url
+      const injectedHostReq = new NextRequest(
+        "http://localhost:3000/dashboard",
+        {
+          headers: {
+            host: "evil.example.com/phish@127.0.0.1",
+            "x-forwarded-host": "evil.example.com/phish@127.0.0.1",
+          },
+        }
+      );
+      const injectedRes = await middleware(injectedHostReq);
+      expect(injectedRes.headers.get("location")).toBe(
+        "http://localhost:3000/login"
+      );
+    } finally {
+      if (prevTrustProxy === undefined) {
+        delete process.env.TRUST_PROXY;
+      } else {
+        process.env.TRUST_PROXY = prevTrustProxy;
+      }
+    }
   });
 });

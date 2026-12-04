@@ -160,7 +160,9 @@ export async function runDatabaseBenchmark(rows: number): Promise<void> {
   const sessionSampleCount = Math.min(rows, 20_000);
   const auditSampleCount = Math.min(rows * 2, 40_000);
   const targetSeq = Math.max(1, Math.floor(rows / 2));
-  const targetEmail = `bench-${String(targetSeq).padStart(7, "0")}${BENCH_EMAIL_SUFFIX}`;
+  const formatSeq = (seq: number) =>
+    seq <= 9_999 ? String(seq).padStart(4, "0") : String(seq);
+  const targetEmail = `bench-${formatSeq(targetSeq)}${BENCH_EMAIL_SUFFIX}`;
 
   logger.info("db/bench", "开始准备 PostgreSQL 19 索引基准测试数据", {
     rows,
@@ -181,9 +183,9 @@ export async function runDatabaseBenchmark(rows: number): Promise<void> {
       )
       SELECT
         uuidv7(),
-        'bench-' || lpad(gs::text, 7, '0') || ${BENCH_EMAIL_SUFFIX},
+        'bench-' || CASE WHEN gs <= 9999 THEN lpad(gs::text, 4, '0') ELSE gs::text END || ${BENCH_EMAIL_SUFFIX},
         '$argon2id$v=19$m=19456,t=2,p=1$benchplaceholder$benchplaceholderhash',
-        'Bench User ' || gs::text,
+        '压测用户 ' || CASE WHEN gs <= 9999 THEN lpad(gs::text, 4, '0') ELSE gs::text END,
         'Synthetic benchmark record',
         'Asia/Shanghai',
         CASE WHEN gs % 20 = 0 THEN 'disabled' ELSE 'active' END,
@@ -307,6 +309,16 @@ export async function runDatabaseBenchmark(rows: number): Promise<void> {
       FROM generate_series(1, 25) AS gs
     `);
 
+    // PG GIN 索引默认开启 fastupdate，批量注入后先刷空 pending list 再 ANALYZE，防止优化器退化为 Seq Scan
+    for (const ginIndex of [
+      "users_email_trgm_idx",
+      "users_display_name_trgm_idx",
+    ] as const) {
+      await db.execute(
+        sql`SELECT gin_clean_pending_list(idx) FROM (SELECT to_regclass(${ginIndex}) AS idx) AS t WHERE idx IS NOT NULL`
+      );
+    }
+
     await db.execute(sql.raw(`ANALYZE "users";`));
     await db.execute(sql.raw(`ANALYZE "user_sessions";`));
     await db.execute(sql.raw(`ANALYZE "security_audit_logs";`));
@@ -374,6 +386,17 @@ export async function runDatabaseBenchmark(rows: number): Promise<void> {
         "后台近期失败安全告警倒序检索",
         "security_audit_logs_status_time_idx",
         sql`SELECT "id", "user_id", "event_type", "created_at" FROM "security_audit_logs" WHERE "status" = 'failure' ORDER BY "created_at" DESC LIMIT 10`
+      ),
+      // 0005 新增 pg_trgm GIN 模糊搜索索引验证
+      await runExplainQuery(
+        "后台用户邮箱 pg_trgm GIN 模糊检索",
+        "users_email_trgm_idx",
+        sql`SELECT "id", "email", "display_name" FROM "users" WHERE "email" ILIKE '%bench-0042%' LIMIT 20`
+      ),
+      await runExplainQuery(
+        "后台用户昵称 pg_trgm GIN 模糊检索",
+        "users_display_name_trgm_idx",
+        sql`SELECT "id", "email", "display_name" FROM "users" WHERE "display_name" ILIKE '%用户 0042%' LIMIT 20`
       ),
     ];
 

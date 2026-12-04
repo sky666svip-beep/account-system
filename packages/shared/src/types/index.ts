@@ -1,11 +1,14 @@
 import type {
   AdminAuditAction,
   AdminAuditTargetType,
+  AdminExportFormat,
   AdminPermission,
   AdminRole,
   AdminStatus,
   BuiltinAdminAuditAction,
   BuiltinAdminAuditTargetType,
+  ExtendedAdminAuditAction,
+  ExtendedAdminAuditTargetType,
 } from "../validations/admin";
 import type {
   AuditEventCategory,
@@ -13,10 +16,17 @@ import type {
   AuditEventType,
   DeviceType,
 } from "../validations/security";
+import type {
+  WebhookDeliveryStatus,
+  WebhookEndpointStatus,
+  WebhookEventType,
+  WebhookSubscribableEvent,
+} from "../validations/webhook";
 
 export type {
   AdminAuditAction,
   AdminAuditTargetType,
+  AdminExportFormat,
   AdminPermission,
   AdminRole,
   AdminStatus,
@@ -26,6 +36,12 @@ export type {
   BuiltinAdminAuditAction,
   BuiltinAdminAuditTargetType,
   DeviceType,
+  ExtendedAdminAuditAction,
+  ExtendedAdminAuditTargetType,
+  WebhookDeliveryStatus,
+  WebhookEndpointStatus,
+  WebhookEventType,
+  WebhookSubscribableEvent,
 };
 
 /** 共享语言标识类型 */
@@ -167,10 +183,77 @@ export interface AuditLogListResult {
   limit: number;
   offset: number;
   hasMore: boolean;
+  nextCursor?: string | null;
+}
+
+/** 内置 OAuth 2.0 / OIDC 身份提供商标识 */
+export type BuiltinOAuthProvider = "github" | "google" | "oidc";
+/** 通用 OAuth / OIDC 身份提供商标识（支持自定义提供商名称无侵入扩展） */
+export type OAuthProvider = BuiltinOAuthProvider | (string & {});
+
+/** 前端可见的第三方登录提供商状态摘要 */
+export interface OAuthProviderInfo {
+  id: OAuthProvider;
+  name: string;
+  enabled: boolean;
+}
+
+/** 单条已绑定的外部 OAuth / OIDC 身份契约 */
+export interface UserIdentityItem {
+  id: string;
+  provider: OAuthProvider;
+  providerAccountId: string;
+  providerEmail: string | null;
+  emailVerified: boolean;
+  displayName: string;
+  avatarUrl: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** GET /api/account/identities 响应数据 */
+export interface UserIdentitiesResult {
+  identities: UserIdentityItem[];
+  hasPassword: boolean;
+  canUnlink: boolean;
+  availableProviders: OAuthProviderInfo[];
+}
+
+/** DELETE /api/account/identities/[identityId] 响应数据 */
+export interface UnlinkIdentityResult {
+  unlinkedId: string;
+  provider: OAuthProvider;
+  message: string;
 }
 
 /** 依赖服务健康状态 */
 export type ServiceHealth = "up" | "down";
+
+/** /api/live 存活探针响应契约（零外部依赖 I/O） */
+export interface LivenessStatus {
+  status: "alive";
+  app: string;
+  uptimeSeconds: number;
+  timestamp: string;
+}
+
+/** /api/ready 就绪探针响应契约（校验数据库与缓存实时连通性） */
+export interface ReadinessStatus {
+  status: "ready" | "not_ready";
+  app: string;
+  db: ServiceHealth;
+  redis: ServiceHealth;
+  mode: {
+    db: "postgres" | "pglite";
+    redis: "redis" | "memory";
+  };
+  latencyMs?: {
+    db: number;
+    redis: number;
+  };
+  uptimeSeconds: number;
+  timestamp: string;
+}
 
 /** /api/health 健康探针响应契约 */
 export interface HealthStatus {
@@ -256,6 +339,7 @@ export interface AdminAuditLogListResult {
   limit: number;
   offset: number;
   hasMore: boolean;
+  nextCursor?: string | null;
 }
 
 /** 后台仪表盘注册趋势单日数据点 */
@@ -286,6 +370,7 @@ export interface AdminGlobalSecurityLogListResult {
   limit: number;
   offset: number;
   hasMore: boolean;
+  nextCursor?: string | null;
 }
 
 /** 后台总览仪表盘核心统计契约 */
@@ -326,13 +411,41 @@ export interface AdminUserListResult {
   limit: number;
   offset: number;
   hasMore: boolean;
+  nextCursor?: string | null;
 }
 
-/** 后台单个用户完整详情（资料 + 活跃会话 + 最近安全日志） */
+/** 后台批量用户操作单项失败明细 */
+export interface AdminBatchOperationFailure {
+  userId: string;
+  code: string;
+  message: string;
+}
+
+/** 后台批量修改用户状态响应契约 */
+export interface AdminBatchUserStatusResult {
+  requestedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  status: AccountStatus;
+  failures: AdminBatchOperationFailure[];
+  message: string;
+}
+
+/** 后台批量强制下线用户会话响应契约 */
+export interface AdminBatchRevokeSessionsResult {
+  requestedCount: number;
+  affectedUserCount: number;
+  revokedSessionCount: number;
+  failures: AdminBatchOperationFailure[];
+  message: string;
+}
+
+/** 后台单个用户完整详情（资料 + 活跃会话 + 最近安全日志 + 外部绑定身份） */
 export interface AdminUserDetail {
   user: AccountProfile & { sessionVersion: number };
   activeSessions: ActiveSessionItem[];
   recentAuditLogs: AuditLogItem[];
+  linkedIdentities?: UserIdentityItem[];
 }
 
 /** 管理员账号列表单项契约 */
@@ -357,9 +470,77 @@ export interface AdminAccountListResult {
   limit: number;
   offset: number;
   hasMore: boolean;
+  nextCursor?: string | null;
 }
 
-/** 数据库核心表体量统计 */
+/** 后台 Webhook 端点脱敏展示契约（严禁泄露密文或完整密钥） */
+export interface WebhookEndpointItem {
+  id: string;
+  name: string;
+  url: string;
+  secretPrefix: string;
+  events: string[];
+  status: WebhookEndpointStatus;
+  description: string;
+  timeoutMs: number;
+  maxRetries: number;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 创建或轮换 Webhook 端点密钥时的一次性返回契约（仅此次返回明文 secret） */
+export interface WebhookEndpointCreatedResult {
+  endpoint: WebhookEndpointItem;
+  secret: string;
+}
+
+/** Webhook 端点列表响应 */
+export interface WebhookEndpointListResult {
+  endpoints: WebhookEndpointItem[];
+  total: number;
+}
+
+/** 单条 Webhook 投递记录展示契约 */
+export interface WebhookDeliveryItem {
+  id: string;
+  endpointId: string;
+  endpointName?: string;
+  eventId: string;
+  eventType: WebhookEventType | (string & {});
+  status: WebhookDeliveryStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  nextAttemptAt: string | null;
+  lastHttpStatus: number | null;
+  lastError: string;
+  lastDurationMs: number | null;
+  deliveredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Webhook 投递记录分页响应 */
+export interface WebhookDeliveryListResult {
+  deliveries: WebhookDeliveryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextCursor?: string | null;
+}
+
+/** Webhook 端点即时 Ping 连通性测试结果 */
+export interface WebhookTestPingResult {
+  deliveryId: string;
+  endpointId: string;
+  status: WebhookDeliveryStatus;
+  httpStatus: number | null;
+  durationMs: number;
+  error: string;
+}
+
+/** 数据库核心表体量统计（新增 4 项 v3 计数保持可选以平滑兼容存量调用方） */
 export interface AdminTableStats {
   users: number;
   userSessions: number;
@@ -369,6 +550,10 @@ export interface AdminTableStats {
   adminSessions: number;
   activeAdminSessions: number;
   adminAuditLogs: number;
+  userIdentities?: number;
+  webhookEndpoints?: number;
+  webhookDeliveries?: number;
+  deadLetterWebhookDeliveries?: number;
 }
 
 /** 生产环境安全预检摘要 */
@@ -395,5 +580,7 @@ export interface AdminSystemStatus {
     sessionRetentionDays: number;
     auditLogRetentionDays: number;
     adminAuditLogRetentionDays: number;
+    webhookDeliveryRetentionDays?: number;
+    metricsEnabled?: boolean;
   };
 }

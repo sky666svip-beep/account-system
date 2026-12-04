@@ -51,8 +51,11 @@ import { ResetAdminPasswordModal } from "@/components/admins/ResetAdminPasswordM
 import { useAdminSession } from "@/components/layout/AdminSessionContext";
 import { useLocale } from "@/components/layout/LocaleProvider";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import {
+  CursorPaginationBar,
+  useCursorStack,
+} from "@/components/ui/CursorPaginationBar";
 import { EmptyState, ErrorBanner } from "@/components/ui/EmptyState";
-import { PaginationBar } from "@/components/ui/PaginationBar";
 import { RoleBadge } from "@/components/ui/RoleBadge";
 import { AccountStatusBadge } from "@/components/ui/StatusBadge";
 import { useToast } from "@/components/ui/Toast";
@@ -81,13 +84,14 @@ export default function AdminsPage() {
   const [searchQuery, setSearchQuery] = React.useState("");
   const [roleFilter, setRoleFilter] = React.useState<RoleFilter>("all");
   const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
-  const [offset, setOffset] = React.useState(0);
+  const cursor = useCursorStack();
 
   const [result, setResult] = React.useState<AdminAccountListResult | null>(
     null
   );
   const [isLoading, setIsLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
+  const [invalidCursorError, setInvalidCursorError] = React.useState(false);
 
   const [createOpen, setCreateOpen] = React.useState(false);
   const [editTarget, setEditTarget] =
@@ -105,13 +109,14 @@ export default function AdminsPage() {
 
     setIsLoading(true);
     setError(null);
+    setInvalidCursorError(false);
     try {
       const qs = buildQueryString({
         search: searchQuery,
         role: roleFilter,
         status: statusFilter,
         limit: PAGE_LIMIT,
-        offset,
+        cursor: cursor.currentCursor,
       });
       const data = await adminFetch<AdminAccountListResult>(
         `/api/admin/admins${qs}`,
@@ -123,6 +128,9 @@ export default function AdminsPage() {
       if (isAbortError(err) || controller.signal.aborted) return;
       if (err instanceof AdminApiError) {
         if (err.status === 401) return;
+        if (err.code === "INVALID_CURSOR") {
+          setInvalidCursorError(true);
+        }
         setError(getLocalizedApiError(err.code, err.message, localeRef.current));
       } else {
         setError(dictRef.current.common.networkError);
@@ -132,7 +140,7 @@ export default function AdminsPage() {
         setIsLoading(false);
       }
     }
-  }, [searchQuery, roleFilter, statusFilter, offset]);
+  }, [searchQuery, roleFilter, statusFilter, cursor.currentCursor]);
 
   React.useEffect(() => {
     void loadAdmins();
@@ -143,7 +151,7 @@ export default function AdminsPage() {
 
   const handleSearchSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setOffset(0);
+    cursor.goFirst();
     setSearchQuery(searchInput.trim());
   };
 
@@ -152,7 +160,15 @@ export default function AdminsPage() {
     setSearchQuery("");
     setRoleFilter("all");
     setStatusFilter("all");
-    setOffset(0);
+    cursor.goFirst();
+  };
+
+  const handleRetryLoad = () => {
+    if (invalidCursorError && cursor.canGoBack) {
+      cursor.goFirst();
+      return;
+    }
+    void loadAdmins();
   };
 
   const handleConfirmRevoke = async () => {
@@ -199,6 +215,12 @@ export default function AdminsPage() {
     },
     {
       label: t.admins.matrixCapabilities.manageUsersAndSessions,
+      super_admin: true,
+      admin: true,
+      auditor: false,
+    },
+    {
+      label: t.admins.matrixCapabilities.manageWebhooks,
       super_admin: true,
       admin: true,
       auditor: false,
@@ -340,7 +362,7 @@ export default function AdminsPage() {
                 aria-label={t.admins.roleFilterLabel}
                 onChange={(event) => {
                   setRoleFilter(event.target.value as RoleFilter);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -359,7 +381,7 @@ export default function AdminsPage() {
                 aria-label={t.admins.statusFilterLabel}
                 onChange={(event) => {
                   setStatusFilter(event.target.value as StatusFilter);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -384,7 +406,7 @@ export default function AdminsPage() {
       </Card>
 
       {error ? (
-        <ErrorBanner message={error} onRetry={() => void loadAdmins()} />
+        <ErrorBanner message={error} onRetry={handleRetryLoad} />
       ) : null}
 
       {/* 管理员账号列表 */}
@@ -620,12 +642,15 @@ export default function AdminsPage() {
             </div>
 
             {result ? (
-              <PaginationBar
+              <CursorPaginationBar
                 total={result.total}
-                limit={result.limit}
-                offset={result.offset}
+                shownCount={admins.length}
+                pageNumber={cursor.pageNumber}
                 hasMore={result.hasMore}
-                onPageChange={setOffset}
+                nextCursor={result.nextCursor}
+                onFirst={cursor.goFirst}
+                onPrev={cursor.goPrev}
+                onNext={() => cursor.goNext(result.nextCursor)}
                 disabled={isLoading}
               />
             ) : null}
@@ -639,8 +664,8 @@ export default function AdminsPage() {
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         onCreated={() => {
-          if (offset !== 0) {
-            setOffset(0);
+          if (cursor.canGoBack) {
+            cursor.goFirst();
           } else {
             void loadAdmins();
           }

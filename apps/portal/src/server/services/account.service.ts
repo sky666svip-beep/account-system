@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { Locale } from "@/lib/i18n";
 import type {
   AccountProfile,
@@ -6,6 +7,8 @@ import type {
 } from "@account-system/shared/types";
 import {
   changePasswordSchema,
+  otpCodeSchema,
+  strongPasswordSchema,
   updateProfileSchema,
 } from "@account-system/shared/validations";
 import {
@@ -23,7 +26,9 @@ import {
 } from "@account-system/shared/cache";
 import { db, ensureDatabaseReady } from "@account-system/shared/db";
 import { DomainServiceError, logger } from "@account-system/shared/http";
+import { recordAuthEventMetric } from "@account-system/shared/observability";
 import { formatZodFieldErrors } from "@account-system/shared/utils";
+import { hasUsablePassword } from "@/server/auth/oauth";
 import {
   issueOtpChallenge,
   rollbackOtpChallenge,
@@ -36,6 +41,27 @@ import {
   toAccountProfile,
   userRepository,
 } from "@/server/repositories/user.repository";
+import { emitAccountWebhookEvent } from "@/server/services/event-emitter";
+
+/** 纯 OAuth 无密码账户在安全中心首次设置本地密码时的校验规则（允许省略 currentPassword） */
+const setInitialPasswordSchema = z
+  .object({
+    currentPassword: z.string().max(128).optional().default(""),
+    code: otpCodeSchema,
+    newPassword: strongPasswordSchema,
+    confirmPassword: z
+      .string({ required_error: "请再次输入新密码" })
+      .min(1, "请再次输入新密码"),
+  })
+  .superRefine((data, ctx) => {
+    if (data.newPassword !== data.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["confirmPassword"],
+        message: "两次输入的密码不一致",
+      });
+    }
+  });
 
 export interface AccountClientContext {
   ip?: string;
@@ -137,6 +163,14 @@ export async function updateCurrentAccount(
       changedFields.length > 0
         ? `更新字段：${changedFields.join("、")}`
         : "保存账户基本资料",
+  });
+
+  await emitAccountWebhookEvent("user.profile_updated", {
+    userId,
+    email: updated.email,
+    displayName: updated.displayName,
+    timezone: updated.timezone,
+    changedFields,
   });
 
   return toAccountProfile(updated);
@@ -248,24 +282,12 @@ export async function changePassword(
   jti: string;
   expiresInSeconds: number;
 }> {
-  const parsed = changePasswordSchema.safeParse(rawInput);
-  if (!parsed.success) {
-    const fieldErrors = formatZodFieldErrors(parsed.error);
-    const firstMessage =
-      parsed.error.issues[0]?.message ?? "请检查输入的密码与验证码信息";
-    throw new AccountServiceError(
-      400,
-      "VALIDATION_ERROR",
-      firstMessage,
-      fieldErrors
-    );
-  }
-
   const rateLimit = await checkChangePasswordRateLimit({
     ip: context?.ip ?? "127.0.0.1",
     subjectId: userId,
   });
   if (!rateLimit.allowed) {
+    recordAuthEventMetric("password_changed", "failure");
     throw new AccountServiceError(
       429,
       "RATE_LIMITED",
@@ -281,6 +303,7 @@ export async function changePassword(
   }
 
   if (user.status !== "active") {
+    recordAuthEventMetric("password_changed", "failure");
     throw new AccountServiceError(
       403,
       "ACCOUNT_DISABLED",
@@ -288,15 +311,35 @@ export async function changePassword(
     );
   }
 
-  const isCurrentValid = await verifyPassword(
-    user.passwordHash,
-    parsed.data.currentPassword
-  );
-  if (!isCurrentValid) {
-    const message = "当前密码不正确";
-    throw new AccountServiceError(400, "INVALID_CURRENT_PASSWORD", message, {
-      currentPassword: message,
-    });
+  const userHasPassword = hasUsablePassword(user.passwordHash);
+  const parsed = userHasPassword
+    ? changePasswordSchema.safeParse(rawInput)
+    : setInitialPasswordSchema.safeParse(rawInput);
+
+  if (!parsed.success) {
+    const fieldErrors = formatZodFieldErrors(parsed.error);
+    const firstMessage =
+      parsed.error.issues[0]?.message ?? "请检查输入的密码与验证码信息";
+    throw new AccountServiceError(
+      400,
+      "VALIDATION_ERROR",
+      firstMessage,
+      fieldErrors
+    );
+  }
+
+  if (userHasPassword) {
+    const isCurrentValid = await verifyPassword(
+      user.passwordHash,
+      parsed.data.currentPassword
+    );
+    if (!isCurrentValid) {
+      recordAuthEventMetric("password_changed", "failure");
+      const message = "当前密码不正确";
+      throw new AccountServiceError(400, "INVALID_CURRENT_PASSWORD", message, {
+        currentPassword: message,
+      });
+    }
   }
 
   const otpResult = await verifyAndConsumeOtp({
@@ -306,6 +349,7 @@ export async function changePassword(
   });
 
   if (!otpResult.ok) {
+    recordAuthEventMetric("password_changed", "failure");
     if (otpResult.reason === "MAX_ATTEMPTS_EXCEEDED") {
       const message = "验证码错误次数过多已自动作废，请重新获取";
       throw new AccountServiceError(400, "OTP_MAX_ATTEMPTS", message, {
@@ -412,13 +456,26 @@ export async function changePassword(
     status: "success",
     ipAddress: context?.ip,
     userAgent: context?.userAgent,
-    detail: `安全中心修改登录密码，会话版本升级至 v${updated.sessionVersion}，当前设备保持登录且其他设备已下线`,
+    detail: userHasPassword
+      ? `安全中心修改登录密码，会话版本升级至 v${updated.sessionVersion}，当前设备保持登录且其他设备已下线`
+      : `纯第三方账户在安全中心首次设置本地密码，会话版本升级至 v${updated.sessionVersion}`,
   });
+
+  await emitAccountWebhookEvent("user.password_changed", {
+    userId: user.id,
+    email: user.email,
+    sessionVersion: updated.sessionVersion,
+    revokedSessionCount: revokedList.length,
+    initialPasswordSetup: !userHasPassword,
+  });
+  recordAuthEventMetric("password_changed", "success");
 
   return {
     result: {
       changed: true,
-      message: "密码修改成功，当前设备已保持登录，其他设备已安全下线",
+      message: userHasPassword
+        ? "密码修改成功，当前设备已保持登录，其他设备已安全下线"
+        : "本地登录密码设置成功，当前设备已保持登录",
     },
     sessionVersion: updated.sessionVersion,
     token: signed.token,

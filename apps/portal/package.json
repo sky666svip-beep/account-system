@@ -1,6 +1,6 @@
 {
   "name": "@account-system/portal",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "scripts": {
     "dev": "next dev -p 3000",
@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@account-system/shared": "workspace:*",
+    "arctic": "^3.7.0",
     "drizzle-orm": "^0.45.4",
     "lucide-react": "^0.577.0",
     "next": "^15.5.29",

@@ -12,6 +12,12 @@ import {
 } from "./index";
 
 const DUPLICATE_SCHEMA_ERROR_CODES = new Set(["42P07", "42710"]);
+const PGLITE_UNSUPPORTED_EXTENSION_ERROR_CODES = new Set([
+  "0A000",
+  "58P01",
+  "42704",
+]);
+const PG_TRGM_STATEMENT_PATTERN = /\bpg_trgm\b|\bgin_trgm_ops\b/i;
 /** 多副本 PostgreSQL 并发启动迁移互斥锁固定 ID（account-system migration lock） */
 const MIGRATION_ADVISORY_LOCK_ID = 706_431_209;
 
@@ -40,11 +46,40 @@ function getPgErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+function getPgErrorMessage(error: unknown): string {
+  if (!error || typeof error !== "object") {
+    return typeof error === "string" ? error : "";
+  }
+  const err = error as { message?: unknown; cause?: { message?: unknown } };
+  const parts: string[] = [];
+  if (typeof err.message === "string") {
+    parts.push(err.message);
+  }
+  if (typeof err.cause?.message === "string") {
+    parts.push(err.cause.message);
+  }
+  return parts.join(" ");
+}
+
+function isPgTrgmStatement(stmt: string): boolean {
+  return PG_TRGM_STATEMENT_PATTERN.test(stmt);
+}
+
+function isPgliteUnsupportedTrgmError(error: unknown): boolean {
+  const code = getPgErrorCode(error);
+  if (code && PGLITE_UNSUPPORTED_EXTENSION_ERROR_CODES.has(code)) {
+    return true;
+  }
+  const message = getPgErrorMessage(error).toLowerCase();
+  return message.includes("pg_trgm") || message.includes("gin_trgm_ops");
+}
+
 export interface MigrationRunResult {
   mode: "postgres" | "pglite";
   totalMigrations: number;
   appliedCount: number;
   baselinedCount: number;
+  skippedStatements?: number;
 }
 
 /**
@@ -85,12 +120,12 @@ export async function runDatabaseMigrations(
     const lastCreatedAt =
       existingRows.length > 0 ? Number(existingRows[0].created_at) : null;
 
-    // 判断是否为已通过 db:push 或 db:seed 建表但尚无迁移历史记录的存量库（检测全部 6 张业务表）
+    // 判断是否为已通过 db:push 或 db:seed 建表但尚无迁移历史记录的存量库（检测全部 9 张核心表）
     let isPreExistingPushedSchema = false;
     if (existingRows.length === 0) {
       const tableCheck = await db.execute(
         sql.raw(
-          `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users', 'user_sessions', 'security_audit_logs', 'admin_users', 'admin_sessions', 'admin_audit_logs');`
+          `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users', 'user_sessions', 'security_audit_logs', 'admin_users', 'admin_sessions', 'admin_audit_logs', 'user_identities', 'webhook_endpoints', 'webhook_deliveries');`
         )
       );
       const countRow = extractRows<{ cnt: number | string }>(tableCheck)[0];
@@ -99,6 +134,7 @@ export async function runDatabaseMigrations(
 
     let appliedCount = 0;
     let baselinedCount = 0;
+    let skippedStatements = 0;
 
     for (const migration of migrations) {
       if (
@@ -119,9 +155,26 @@ export async function runDatabaseMigrations(
             await db.execute(sql.raw(stmt));
           } catch (error) {
             const code = getPgErrorCode(error);
-            if (!code || !DUPLICATE_SCHEMA_ERROR_CODES.has(code)) {
-              throw error;
+            if (code && DUPLICATE_SCHEMA_ERROR_CODES.has(code)) {
+              continue;
             }
+            if (
+              mode === "pglite" &&
+              isPgTrgmStatement(stmt) &&
+              isPgliteUnsupportedTrgmError(error)
+            ) {
+              skippedStatements += 1;
+              logger.info(
+                "db/migrate",
+                "PGlite 嵌入式模式不支持 pg_trgm 扩展，已跳过该 GIN 索引语句",
+                {
+                  sqlState: code ?? "UNKNOWN",
+                  statement: stmt.slice(0, 120),
+                }
+              );
+              continue;
+            }
+            throw error;
           }
         }
         await db.execute(
@@ -134,7 +187,38 @@ export async function runDatabaseMigrations(
       // 正常版本迁移：单份迁移的 DDL 与记录写入包裹在事务内保证原子性，避免半完成状态卡死重试
       await db.transaction(async (tx) => {
         for (const stmt of statements) {
-          await tx.execute(sql.raw(stmt));
+          if (mode === "pglite" && isPgTrgmStatement(stmt)) {
+            // PGlite 事务内使用 SAVEPOINT 隔离可选扩展语句，避免单句失败污染整笔事务状态（25P02）
+            await tx.execute(sql.raw(`SAVEPOINT "pglite_trgm_compat";`));
+            try {
+              await tx.execute(sql.raw(stmt));
+              await tx.execute(
+                sql.raw(`RELEASE SAVEPOINT "pglite_trgm_compat";`)
+              );
+            } catch (error) {
+              await tx.execute(
+                sql.raw(`ROLLBACK TO SAVEPOINT "pglite_trgm_compat";`)
+              );
+              await tx.execute(
+                sql.raw(`RELEASE SAVEPOINT "pglite_trgm_compat";`)
+              );
+              if (isPgliteUnsupportedTrgmError(error)) {
+                skippedStatements += 1;
+                logger.info(
+                  "db/migrate",
+                  "PGlite 嵌入式模式不支持 pg_trgm 扩展，已跳过该 GIN 索引语句",
+                  {
+                    sqlState: getPgErrorCode(error) ?? "UNKNOWN",
+                    statement: stmt.slice(0, 120),
+                  }
+                );
+                continue;
+              }
+              throw error;
+            }
+          } else {
+            await tx.execute(sql.raw(stmt));
+          }
         }
         await tx.execute(
           sql`INSERT INTO "drizzle"."__drizzle_migrations" ("hash", "created_at") VALUES (${migration.hash}, ${migration.folderMillis});`
@@ -148,6 +232,7 @@ export async function runDatabaseMigrations(
       totalMigrations: migrations.length,
       appliedCount,
       baselinedCount,
+      ...(skippedStatements > 0 ? { skippedStatements } : {}),
     };
   });
 }

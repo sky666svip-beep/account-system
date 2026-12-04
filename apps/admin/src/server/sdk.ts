@@ -1,8 +1,21 @@
 import { cookies } from "next/headers";
 import type { NextRequest } from "next/server";
 import { buildAdminCacheKey } from "@account-system/shared/cache";
+import {
+  createBatchedExportStream,
+  escapeCsvCell,
+} from "@account-system/shared/export";
 import { logger, readCookieFromRequest } from "@account-system/shared/http";
+import { recordAuthEventMetric } from "@account-system/shared/observability";
+import {
+  decodeKeysetCursor,
+  encodeKeysetCursor,
+} from "@account-system/shared/pagination";
 import type { AdminPermission, AdminRole } from "@account-system/shared/types";
+import {
+  dispatchAccountEvent,
+  verifyWebhookSignature,
+} from "@account-system/shared/webhooks";
 import { ADMIN_BRAND } from "@/lib/config/admin";
 import {
   getAdminSessionCookieName,
@@ -74,7 +87,7 @@ export async function requireCurrentAdmin(
 export async function recordAdminAuditLog(
   input: RecordAdminAuditLogInput
 ): Promise<void> {
-  return adminAuditRepository.recordAuditLog(input);
+  await adminAuditRepository.recordAuditLog(input);
 }
 
 /**
@@ -90,14 +103,21 @@ export {
   buildAdminCacheKey,
   createAdminAuthApiHandler,
   createAdminPublicApiHandler,
+  createBatchedExportStream,
+  decodeKeysetCursor,
+  dispatchAccountEvent,
+  encodeKeysetCursor,
+  escapeCsvCell,
   getAdminSessionCookieName,
   hasAdminPermission,
   logger,
   parseJsonBody,
   parseQueryParams,
   parseUuidPathParam,
+  recordAuthEventMetric,
   requireAdminRole,
   verifyAdminSessionToken,
+  verifyWebhookSignature,
   type AdminAuthHandlerOptions,
   type AdminPermission,
   type AdminRole,

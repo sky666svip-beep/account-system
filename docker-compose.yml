@@ -86,6 +86,8 @@ services:
       DB_POOL_MAX: ${DB_POOL_MAX:-20}
       DB_PREPARE: ${DB_PREPARE:-true}
       REDIS_URL: redis://redis:6379
+      # 门户对外基准地址（用于 OAuth 2.0 / OIDC 回调 URL；留空时从请求头推导）
+      APP_BASE_URL: ${APP_BASE_URL:-}
       # 门户独立 JWT 签名密钥（最小权限：仅注入门户容器，不注入 ADMIN_JWT_SECRET）
       JWT_SECRET: ${JWT_SECRET:-replace-with-at-least-32-chars-production-secret}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
@@ -96,6 +98,25 @@ services:
       # 数据生命周期治理
       SESSION_RETENTION_DAYS: ${SESSION_RETENTION_DAYS:-30}
       AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-180}
+      # 云原生 Prometheus 监控指标令牌（留空时 /api/metrics 返回 404 默认关闭）
+      METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-}
+      # Webhook 账户事件实时分发加密密钥、SSRF 策略与投递日志保留周期
+      WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:-}
+      WEBHOOK_ALLOW_PRIVATE_URLS: ${WEBHOOK_ALLOW_PRIVATE_URLS:-false}
+      WEBHOOK_DELIVERY_RETENTION_DAYS: ${WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
+      # 通用 OAuth 2.0 / OIDC 按需第三方登录配置（未配置项自动关闭）
+      OAUTH_GITHUB_CLIENT_ID: ${OAUTH_GITHUB_CLIENT_ID:-}
+      OAUTH_GITHUB_CLIENT_SECRET: ${OAUTH_GITHUB_CLIENT_SECRET:-}
+      OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
+      OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}
+      OAUTH_OIDC_ISSUER: ${OAUTH_OIDC_ISSUER:-}
+      OAUTH_OIDC_CLIENT_ID: ${OAUTH_OIDC_CLIENT_ID:-}
+      OAUTH_OIDC_CLIENT_SECRET: ${OAUTH_OIDC_CLIENT_SECRET:-}
+      OAUTH_OIDC_NAME: ${OAUTH_OIDC_NAME:-}
+      OAUTH_OIDC_CODE: ${OAUTH_OIDC_CODE:-}
+      OAUTH_OIDC_AUTHORIZATION_ENDPOINT: ${OAUTH_OIDC_AUTHORIZATION_ENDPOINT:-}
+      OAUTH_OIDC_TOKEN_ENDPOINT: ${OAUTH_OIDC_TOKEN_ENDPOINT:-}
+      OAUTH_OIDC_USERINFO_ENDPOINT: ${OAUTH_OIDC_USERINFO_ENDPOINT:-}
       # 门户演示模式与可选演示账号配置（生产环境请保持关闭）
       APP_DEMO_MODE: ${APP_DEMO_MODE:-false}
       NEXT_PUBLIC_APP_DEMO_MODE: ${NEXT_PUBLIC_APP_DEMO_MODE:-false}
@@ -112,7 +133,7 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       EXTRA_ALLOWED_EMAIL_DOMAINS: ${EXTRA_ALLOWED_EMAIL_DOMAINS:-}
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/ready || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -170,6 +191,12 @@ services:
       SESSION_RETENTION_DAYS: ${SESSION_RETENTION_DAYS:-30}
       AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-180}
       ADMIN_AUDIT_LOG_RETENTION_DAYS: ${ADMIN_AUDIT_LOG_RETENTION_DAYS:-365}
+      WEBHOOK_DELIVERY_RETENTION_DAYS: ${WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
+      # 云原生 Prometheus 指标令牌与 Webhook 管理/加密/SSRF 策略
+      APP_BASE_URL: ${APP_BASE_URL:-}
+      METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-}
+      WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:-}
+      WEBHOOK_ALLOW_PRIVATE_URLS: ${WEBHOOK_ALLOW_PRIVATE_URLS:-false}
       # 后台初始超管配置与演示模式开关（生产环境请关闭演示模式）
       ADMIN_INIT_EMAIL: ${ADMIN_INIT_EMAIL:-}
       ADMIN_INIT_PASSWORD: ${ADMIN_INIT_PASSWORD:-}
@@ -179,11 +206,36 @@ services:
       NEXT_PUBLIC_ADMIN_DEMO_EMAIL: ${NEXT_PUBLIC_ADMIN_DEMO_EMAIL:-}
       NEXT_PUBLIC_ADMIN_DEMO_PASSWORD: ${NEXT_PUBLIC_ADMIN_DEMO_PASSWORD:-}
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/ready || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  # 可选常驻 Webhook 重试队列消费 Worker（通过 docker compose --profile worker up -d 按需启停）
+  # 复用 builder 阶段完整 workspace 与 tsx 运行时，按最小权限仅注入数据库与 Webhook 加密解密配置
+  webhook-worker:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+      target: builder
+    profiles:
+      - worker
+    restart: unless-stopped
+    command: ["pnpm", "webhook:worker"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-portal}:${POSTGRES_PASSWORD:-portal_secret_change_me}@db:5432/${POSTGRES_DB:-account_portal}
+      DB_POOL_MAX: ${DB_POOL_MAX:-10}
+      DB_PREPARE: ${DB_PREPARE:-true}
+      WEBHOOK_ENCRYPTION_KEY: ${WEBHOOK_ENCRYPTION_KEY:-}
+      WEBHOOK_ALLOW_PRIVATE_URLS: ${WEBHOOK_ALLOW_PRIVATE_URLS:-false}
+      WEBHOOK_DELIVERY_RETENTION_DAYS: ${WEBHOOK_DELIVERY_RETENTION_DAYS:-30}
+      WEBHOOK_WORKER_INTERVAL_MS: ${WEBHOOK_WORKER_INTERVAL_MS:-10000}
+      WEBHOOK_WORKER_BATCH_SIZE: ${WEBHOOK_WORKER_BATCH_SIZE:-50}
 
 volumes:
   pg_data:

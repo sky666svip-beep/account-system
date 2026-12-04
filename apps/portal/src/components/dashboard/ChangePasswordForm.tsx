@@ -17,7 +17,12 @@ import type {
   ChangePasswordResult,
   SendCodeResult,
 } from "@account-system/shared/types";
-import { changePasswordSchema } from "@account-system/shared/validations";
+import {
+  changePasswordSchema,
+  otpCodeSchema,
+  strongPasswordSchema,
+} from "@account-system/shared/validations";
+import { z } from "zod";
 import { PasswordInput } from "@/components/auth/PasswordInput";
 import { PasswordStrengthMeter } from "@/components/auth/PasswordStrengthMeter";
 import {
@@ -37,8 +42,28 @@ import { useToast } from "@/components/ui/Toast";
 
 interface ChangePasswordFormProps {
   account: AccountProfile;
+  /** 是否已设置本地密码（纯 OAuth 账户为 false 时切为免原密码初始设密模式） */
+  hasPassword?: boolean;
   onSuccess?: () => void;
 }
+
+const initialPasswordClientSchema = z
+  .object({
+    code: otpCodeSchema,
+    newPassword: strongPasswordSchema,
+    confirmPassword: z
+      .string({ required_error: "请再次输入新密码" })
+      .min(1, "请再次输入新密码"),
+  })
+  .superRefine((data, ctx) => {
+    if (data.newPassword !== data.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["confirmPassword"],
+        message: "两次输入的密码不一致",
+      });
+    }
+  });
 
 interface ChangePasswordValues {
   code: string;
@@ -69,6 +94,7 @@ function parseRetryAfterSeconds(response: Response): number | undefined {
 /** 安全中心密码修改面板（双语 + 分区双栏瑞士极简卡片布局） */
 export function ChangePasswordForm({
   account,
+  hasPassword = true,
   onSuccess,
 }: ChangePasswordFormProps) {
   const router = useRouter();
@@ -91,7 +117,9 @@ export function ChangePasswordForm({
 
   const extractErrors = React.useCallback(
     (nextValues: ChangePasswordValues): ChangePasswordFieldErrors => {
-      const result = changePasswordSchema.safeParse(nextValues);
+      const result = hasPassword
+        ? changePasswordSchema.safeParse(nextValues)
+        : initialPasswordClientSchema.safeParse(nextValues);
       if (result.success) return {};
 
       const errors: ChangePasswordFieldErrors = {};
@@ -103,7 +131,7 @@ export function ChangePasswordForm({
       }
       return errors;
     },
-    [locale, t]
+    [hasPassword, locale, t]
   );
 
   const hasAnyInput = React.useMemo(
@@ -218,7 +246,9 @@ export function ChangePasswordForm({
     setHasSubmitted(true);
     setFormError(null);
 
-    const parsed = changePasswordSchema.safeParse(values);
+    const parsed = hasPassword
+      ? changePasswordSchema.safeParse(values)
+      : initialPasswordClientSchema.safeParse(values);
     if (!parsed.success) {
       setFieldErrors(extractErrors(values));
       return;
@@ -291,7 +321,11 @@ export function ChangePasswordForm({
       }
 
       handleReset();
-      toast.success(t.security.changeSuccessToast);
+      toast.success(
+        hasPassword
+          ? t.security.changeSuccessToast
+          : t.security.setPasswordSuccessToast
+      );
       onSuccess?.();
       router.refresh();
     } catch {
@@ -307,10 +341,10 @@ export function ChangePasswordForm({
       <div className="space-y-3 lg:col-span-4">
         <div>
           <h2 className="text-base font-semibold tracking-tight text-ink">
-            {t.security.passwordTitle}
+            {hasPassword ? t.security.passwordTitle : t.security.setPasswordTitle}
           </h2>
           <p className="mt-1 text-sm leading-relaxed text-ink-secondary">
-            {t.security.passwordDesc}
+            {hasPassword ? t.security.passwordDesc : t.security.setPasswordDesc}
           </p>
         </div>
 
@@ -419,37 +453,39 @@ export function ChangePasswordForm({
                 ) : null}
               </div>
 
-              <div className="space-y-1.5">
-                <FieldLabel htmlFor="security-current-password" required>
-                  {t.security.currentPasswordLabel}
-                </FieldLabel>
-                <PasswordInput
-                  id="security-current-password"
-                  name="currentPassword"
-                  autoComplete="current-password"
-                  maxLength={128}
-                  placeholder={t.security.currentPasswordPlaceholder}
-                  value={values.currentPassword}
-                  onChange={(event) =>
-                    handleFieldChange("currentPassword", event.target.value)
-                  }
-                  hasError={Boolean(fieldErrors.currentPassword)}
-                  aria-describedby={
-                    fieldErrors.currentPassword
-                      ? "security-current-password-error"
-                      : undefined
-                  }
-                  disabled={isSaving}
-                />
-                {fieldErrors.currentPassword ? (
-                  <p
-                    id="security-current-password-error"
-                    className="text-xs text-danger-text"
-                  >
-                    {fieldErrors.currentPassword}
-                  </p>
-                ) : null}
-              </div>
+              {hasPassword ? (
+                <div className="space-y-1.5">
+                  <FieldLabel htmlFor="security-current-password" required>
+                    {t.security.currentPasswordLabel}
+                  </FieldLabel>
+                  <PasswordInput
+                    id="security-current-password"
+                    name="currentPassword"
+                    autoComplete="current-password"
+                    maxLength={128}
+                    placeholder={t.security.currentPasswordPlaceholder}
+                    value={values.currentPassword}
+                    onChange={(event) =>
+                      handleFieldChange("currentPassword", event.target.value)
+                    }
+                    hasError={Boolean(fieldErrors.currentPassword)}
+                    aria-describedby={
+                      fieldErrors.currentPassword
+                        ? "security-current-password-error"
+                        : undefined
+                    }
+                    disabled={isSaving}
+                  />
+                  {fieldErrors.currentPassword ? (
+                    <p
+                      id="security-current-password-error"
+                      className="text-xs text-danger-text"
+                    >
+                      {fieldErrors.currentPassword}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="space-y-1.5">
                 <FieldLabel htmlFor="security-new-password" required>
@@ -548,7 +584,11 @@ export function ChangePasswordForm({
                   className="h-9 px-4"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t.security.submitButton}</span>
+                  <span>
+                    {hasPassword
+                      ? t.security.submitButton
+                      : t.security.setPasswordSubmitButton}
+                  </span>
                 </Button>
               </div>
             </CardFooter>

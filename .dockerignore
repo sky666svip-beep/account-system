@@ -4,6 +4,9 @@
 **/out
 **/build
 **/coverage
+**/test-results
+**/playwright-report
+**/blob-report
 **/*.tsbuildinfo
 
 # 本地嵌入式数据库与敏感环境文件

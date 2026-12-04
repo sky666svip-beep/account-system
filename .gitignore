@@ -18,6 +18,9 @@ build/
 
 # 测试与类型缓存
 coverage/
+test-results/
+playwright-report/
+blob-report/
 *.tsbuildinfo
 next-env.d.ts
 

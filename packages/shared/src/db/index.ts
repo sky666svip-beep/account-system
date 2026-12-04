@@ -113,7 +113,7 @@ export function resolveInitialAdminSeed(options?: SeedAdminOptions) {
   };
 }
 
-/** 幂等建表与全量索引 DDL（覆盖全部 6 张表与 19 条索引，与 schema.ts 保持 1:1 一致） */
+/** 幂等建表与全量索引 DDL（覆盖全部 9 张表与 25 条 B-Tree 索引，与 schema.ts 保持 1:1 一致） */
 export const ALL_TABLES_DDL = `
 CREATE TABLE IF NOT EXISTS "users" (
   "id" uuid PRIMARY KEY NOT NULL,
@@ -215,6 +215,59 @@ CREATE TABLE IF NOT EXISTS "admin_audit_logs" (
 CREATE INDEX IF NOT EXISTS "admin_audit_logs_time_idx" ON "admin_audit_logs" USING btree ("created_at");
 CREATE INDEX IF NOT EXISTS "admin_audit_logs_admin_time_idx" ON "admin_audit_logs" USING btree ("admin_id", "created_at");
 CREATE INDEX IF NOT EXISTS "admin_audit_logs_action_time_idx" ON "admin_audit_logs" USING btree ("action", "created_at");
+
+CREATE TABLE IF NOT EXISTS "user_identities" (
+  "id" uuid PRIMARY KEY NOT NULL,
+  "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+  "provider" varchar(32) NOT NULL,
+  "provider_account_id" varchar(255) NOT NULL,
+  "provider_email" varchar(255),
+  "email_verified" boolean DEFAULT false NOT NULL,
+  "display_name" varchar(128) DEFAULT '' NOT NULL,
+  "avatar_url" varchar(512),
+  "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+  "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "user_identities_provider_account_uidx" ON "user_identities" USING btree ("provider", "provider_account_id");
+CREATE INDEX IF NOT EXISTS "user_identities_user_idx" ON "user_identities" USING btree ("user_id");
+
+CREATE TABLE IF NOT EXISTS "webhook_endpoints" (
+  "id" uuid PRIMARY KEY NOT NULL,
+  "name" varchar(100) NOT NULL,
+  "url" varchar(512) NOT NULL,
+  "secret_encrypted" text NOT NULL,
+  "secret_prefix" varchar(24) NOT NULL,
+  "events" text NOT NULL,
+  "status" varchar(16) DEFAULT 'active' NOT NULL,
+  "description" varchar(256) DEFAULT '' NOT NULL,
+  "timeout_ms" integer DEFAULT 5000 NOT NULL,
+  "max_retries" integer DEFAULT 5 NOT NULL,
+  "created_by" uuid REFERENCES "admin_users"("id") ON DELETE SET NULL,
+  "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+  "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "webhook_endpoints_status_idx" ON "webhook_endpoints" USING btree ("status", "created_at");
+
+CREATE TABLE IF NOT EXISTS "webhook_deliveries" (
+  "id" uuid PRIMARY KEY NOT NULL,
+  "endpoint_id" uuid NOT NULL REFERENCES "webhook_endpoints"("id") ON DELETE CASCADE,
+  "event_id" uuid NOT NULL,
+  "event_type" varchar(64) NOT NULL,
+  "payload" text NOT NULL,
+  "status" varchar(16) DEFAULT 'pending' NOT NULL,
+  "attempt_count" integer DEFAULT 0 NOT NULL,
+  "max_attempts" integer DEFAULT 6 NOT NULL,
+  "next_attempt_at" timestamp with time zone,
+  "last_http_status" integer,
+  "last_error" varchar(512) DEFAULT '' NOT NULL,
+  "last_duration_ms" integer,
+  "delivered_at" timestamp with time zone,
+  "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+  "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "webhook_deliveries_endpoint_time_idx" ON "webhook_deliveries" USING btree ("endpoint_id", "created_at");
+CREATE INDEX IF NOT EXISTS "webhook_deliveries_retry_queue_idx" ON "webhook_deliveries" USING btree ("status", "next_attempt_at");
+CREATE INDEX IF NOT EXISTS "webhook_deliveries_created_at_idx" ON "webhook_deliveries" USING btree ("created_at");
 `;
 
 /** 识别 PostgreSQL / PGlite 唯一约束冲突错误（SQLSTATE 23505） */
@@ -413,7 +466,7 @@ export async function ensureDatabaseReady(): Promise<void> {
   await runtime.readyPromise;
 }
 
-/** 在 PGlite 或 PostgreSQL 上执行全量 6 表与索引幂等建表（供独立种子脚本使用） */
+/** 在 PGlite 或 PostgreSQL 上执行全量 9 表与索引幂等建表（供独立种子脚本使用） */
 export async function ensureAllTablesExist(): Promise<void> {
   const runtime = getRuntime();
   if (runtime.mode === "pglite" && runtime.pgliteClient) {

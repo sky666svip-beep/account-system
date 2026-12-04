@@ -3,8 +3,16 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { RefreshCw, Search, ShieldAlert, X } from "lucide-react";
+import {
+  Download,
+  FileDown,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import type {
+  AdminExportFormat,
   AdminGlobalSecurityLogListResult,
   AuditEventCategory,
 } from "@account-system/shared/types";
@@ -20,6 +28,7 @@ import { AUDIT_EVENT_CATEGORIES } from "@account-system/shared/validations";
 import { formatDateTime, formatShortId } from "@account-system/shared/utils";
 import {
   AdminApiError,
+  adminDownloadFile,
   adminFetch,
   buildQueryString,
   isAbortError,
@@ -33,9 +42,13 @@ import {
   getLocalizedDeviceLabel,
 } from "@/lib/i18n";
 import { useLocale } from "@/components/layout/LocaleProvider";
+import {
+  CursorPaginationBar,
+  useCursorStack,
+} from "@/components/ui/CursorPaginationBar";
 import { EmptyState, ErrorBanner } from "@/components/ui/EmptyState";
-import { PaginationBar } from "@/components/ui/PaginationBar";
 import { OutcomeBadge } from "@/components/ui/StatusBadge";
+import { useToast } from "@/components/ui/Toast";
 
 const PAGE_LIMIT = 20;
 
@@ -46,24 +59,29 @@ function AuditLogsContent() {
   const searchParams = useSearchParams();
   const { locale, t } = useLocale();
   const clientTimeZone = useClientTimeZone();
+  const toast = useToast();
   const localeRef = React.useRef(locale);
   const dictRef = React.useRef(t);
   localeRef.current = locale;
   dictRef.current = t;
 
   const abortControllerRef = React.useRef<AbortController | null>(null);
+  const exportAbortRef = React.useRef<AbortController | null>(null);
   const userIdFilter = searchParams.get("userId")?.trim() || undefined;
 
   const [searchInput, setSearchInput] = React.useState("");
   const [searchQuery, setSearchQuery] = React.useState("");
   const [category, setCategory] = React.useState<AuditEventCategory>("all");
   const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
-  const [offset, setOffset] = React.useState(0);
+  const cursor = useCursorStack();
 
   const [result, setResult] =
     React.useState<AdminGlobalSecurityLogListResult | null>(null);
   const [isLoading, setIsLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
+  const [invalidCursorError, setInvalidCursorError] = React.useState(false);
+  const [exportingFormat, setExportingFormat] =
+    React.useState<AdminExportFormat | null>(null);
 
   const loadLogs = React.useCallback(async () => {
     abortControllerRef.current?.abort();
@@ -72,6 +90,7 @@ function AuditLogsContent() {
 
     setIsLoading(true);
     setError(null);
+    setInvalidCursorError(false);
     try {
       const qs = buildQueryString({
         search: searchQuery,
@@ -79,7 +98,7 @@ function AuditLogsContent() {
         category,
         status: statusFilter,
         limit: PAGE_LIMIT,
-        offset,
+        cursor: cursor.currentCursor,
       });
       const data = await adminFetch<AdminGlobalSecurityLogListResult>(
         `/api/admin/audit-logs${qs}`,
@@ -91,6 +110,9 @@ function AuditLogsContent() {
       if (isAbortError(err) || controller.signal.aborted) return;
       if (err instanceof AdminApiError) {
         if (err.status === 401) return;
+        if (err.code === "INVALID_CURSOR") {
+          setInvalidCursorError(true);
+        }
         setError(getLocalizedApiError(err.code, err.message, localeRef.current));
       } else {
         setError(dictRef.current.common.networkError);
@@ -100,7 +122,13 @@ function AuditLogsContent() {
         setIsLoading(false);
       }
     }
-  }, [searchQuery, userIdFilter, category, statusFilter, offset]);
+  }, [
+    searchQuery,
+    userIdFilter,
+    category,
+    statusFilter,
+    cursor.currentCursor,
+  ]);
 
   React.useEffect(() => {
     void loadLogs();
@@ -109,9 +137,15 @@ function AuditLogsContent() {
     };
   }, [loadLogs]);
 
+  React.useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleSearchSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setOffset(0);
+    cursor.goFirst();
     setSearchQuery(searchInput.trim());
   };
 
@@ -120,9 +154,53 @@ function AuditLogsContent() {
     setSearchQuery("");
     setCategory("all");
     setStatusFilter("all");
-    setOffset(0);
+    cursor.goFirst();
     if (userIdFilter) {
       router.replace("/audit-logs");
+    }
+  };
+
+  const handleRetryLoad = () => {
+    if (invalidCursorError && cursor.canGoBack) {
+      cursor.goFirst();
+      return;
+    }
+    void loadLogs();
+  };
+
+  const handleExport = async (format: AdminExportFormat) => {
+    if (exportingFormat) return;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    setExportingFormat(format);
+    try {
+      const qs = buildQueryString({
+        format,
+        search: searchQuery,
+        userId: userIdFilter,
+        category,
+        status: statusFilter,
+      });
+      await adminDownloadFile(`/api/admin/audit-logs/export${qs}`, {
+        signal: controller.signal,
+        fallbackFilename: `security-audit-logs.${format}`,
+      });
+      if (controller.signal.aborted) return;
+      toast.success(t.common.exportSuccessToast);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
+      if (err instanceof AdminApiError) {
+        if (err.status === 401) return;
+        toast.error(getLocalizedApiError(err.code, err.message, locale));
+      } else {
+        toast.error(t.common.networkError);
+      }
+    } finally {
+      if (exportAbortRef.current === controller) {
+        setExportingFormat(null);
+      }
     }
   };
 
@@ -161,7 +239,7 @@ function AuditLogsContent() {
           <button
             type="button"
             onClick={() => {
-              setOffset(0);
+              cursor.goFirst();
               router.replace("/audit-logs");
             }}
             className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
@@ -172,9 +250,9 @@ function AuditLogsContent() {
         </div>
       ) : null}
 
-      {/* 筛选栏 */}
+      {/* 筛选栏 + 流式导出操作区 */}
       <Card>
-        <CardContent className="p-4">
+        <CardContent className="space-y-3 p-4">
           <form
             onSubmit={handleSearchSubmit}
             className="grid grid-cols-1 gap-3 md:grid-cols-12"
@@ -199,7 +277,7 @@ function AuditLogsContent() {
                 aria-label={t.auditLogs.categoryLabel}
                 onChange={(event) => {
                   setCategory(event.target.value as AuditEventCategory);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -217,7 +295,7 @@ function AuditLogsContent() {
                 aria-label={t.auditLogs.statusLabel}
                 onChange={(event) => {
                   setStatusFilter(event.target.value as StatusFilter);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -238,164 +316,212 @@ function AuditLogsContent() {
               </Button>
             </div>
           </form>
+
+          {/* CSV / JSONL 流式导出工具条（自动继承全部已生效筛选条件） */}
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline pt-3">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={exportingFormat !== null}
+              isLoading={exportingFormat === "csv"}
+              loadingText={t.common.exporting}
+              onClick={() => void handleExport("csv")}
+              className="h-8 text-xs"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.common.exportCsv}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={exportingFormat !== null}
+              isLoading={exportingFormat === "jsonl"}
+              loadingText={t.common.exporting}
+              onClick={() => void handleExport("jsonl")}
+              className="h-8 text-xs"
+            >
+              <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.common.exportJsonl}</span>
+            </Button>
+          </div>
         </CardContent>
       </Card>
 
       {error ? (
-        <ErrorBanner message={error} onRetry={() => void loadLogs()} />
+        <ErrorBanner message={error} onRetry={handleRetryLoad} />
       ) : null}
 
       {/* 全站安全审计表格 + 移动端降级 */}
       {!(error && !result && !isLoading) ? (
-      <Card>
-        {isLoading && !result ? (
-          <div className="space-y-3 p-5" aria-hidden="true">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <div
-                key={i}
-                className="h-12 animate-pulse rounded bg-surface-subtle"
-              />
-            ))}
-          </div>
-        ) : logs.length === 0 ? (
-          <EmptyState
-            icon={ShieldAlert}
-            title={t.auditLogs.emptyTitle}
-            description={t.auditLogs.emptyDesc}
-            action={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={handleReset}
-              >
-                {t.common.reset}
-              </Button>
-            }
-          />
-        ) : (
-          <>
-            <div className="hidden overflow-x-auto md:block">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-hairline bg-surface-subtle/60 text-[11px] font-medium tracking-wider text-ink-secondary uppercase">
-                    <th className="px-5 py-3">{t.auditLogs.colTime}</th>
-                    <th className="px-4 py-3">{t.auditLogs.colUser}</th>
-                    <th className="px-4 py-3">{t.auditLogs.colEvent}</th>
-                    <th className="px-4 py-3">{t.auditLogs.colStatus}</th>
-                    <th className="px-4 py-3">{t.auditLogs.colIpDevice}</th>
-                    <th className="px-5 py-3">{t.auditLogs.colDetail}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-hairline">
-                  {logs.map((item) => {
-                    const visibleDetail = getLocalizedAuditDetail(
-                      item.detail,
-                      locale
-                    );
-                    const userName =
-                      item.userDisplayName || t.common.deletedUser;
-                    return (
-                      <tr
-                        key={item.id}
-                        className="transition-colors hover:bg-surface-subtle/40"
-                      >
-                        <td className="px-5 py-3 text-ink-secondary tabular-mono whitespace-nowrap">
-                          {formatDateTime(item.createdAt, clientTimeZone, locale)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <Link
-                            href={`/users/${item.userId}`}
-                            className="block font-medium text-ink hover:text-accent-text hover:underline"
-                          >
-                            {userName}
-                          </Link>
-                          <span className="text-[11px] text-ink-secondary tabular-mono">
-                            {item.userEmail || `#${formatShortId(item.userId)}`}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 font-medium text-ink whitespace-nowrap">
+        <Card>
+          {isLoading && !result ? (
+            <div className="space-y-3 p-5" aria-hidden="true">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="h-12 animate-pulse rounded bg-surface-subtle"
+                />
+              ))}
+            </div>
+          ) : logs.length === 0 ? (
+            <EmptyState
+              icon={ShieldAlert}
+              title={t.auditLogs.emptyTitle}
+              description={t.auditLogs.emptyDesc}
+              action={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleReset}
+                >
+                  {t.common.reset}
+                </Button>
+              }
+            />
+          ) : (
+            <>
+              <div className="hidden overflow-x-auto md:block">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-hairline bg-surface-subtle/60 text-[11px] font-medium tracking-wider text-ink-secondary uppercase">
+                      <th className="px-5 py-3">{t.auditLogs.colTime}</th>
+                      <th className="px-4 py-3">{t.auditLogs.colUser}</th>
+                      <th className="px-4 py-3">{t.auditLogs.colEvent}</th>
+                      <th className="px-4 py-3">{t.auditLogs.colStatus}</th>
+                      <th className="px-4 py-3">{t.auditLogs.colIpDevice}</th>
+                      <th className="px-5 py-3">{t.auditLogs.colDetail}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {logs.map((item) => {
+                      const visibleDetail = getLocalizedAuditDetail(
+                        item.detail,
+                        locale
+                      );
+                      const userName =
+                        item.userDisplayName || t.common.deletedUser;
+                      return (
+                        <tr
+                          key={item.id}
+                          className="transition-colors hover:bg-surface-subtle/40"
+                        >
+                          <td className="whitespace-nowrap px-5 py-3 text-ink-secondary tabular-mono">
+                            {formatDateTime(
+                              item.createdAt,
+                              clientTimeZone,
+                              locale
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <Link
+                              href={`/users/${item.userId}`}
+                              className="block font-medium text-ink hover:text-accent-text hover:underline"
+                            >
+                              {userName}
+                            </Link>
+                            <span className="text-[11px] text-ink-secondary tabular-mono">
+                              {item.userEmail ||
+                                `#${formatShortId(item.userId)}`}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 font-medium text-ink">
+                            {getLocalizedAuditEventLabel(
+                              item.eventType,
+                              locale
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <OutcomeBadge status={item.status} />
+                          </td>
+                          <td className="px-4 py-3">
+                            <p className="text-ink tabular-mono">
+                              {item.ipAddress}
+                            </p>
+                            <p className="text-[11px] text-ink-secondary">
+                              {getLocalizedDeviceLabel(
+                                item.deviceLabel,
+                                locale
+                              )}
+                            </p>
+                          </td>
+                          <td className="max-w-xs px-5 py-3 text-ink-secondary">
+                            <span className="line-clamp-2">
+                              {visibleDetail ?? "--"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="divide-y divide-hairline md:hidden">
+                {logs.map((item) => {
+                  const visibleDetail = getLocalizedAuditDetail(
+                    item.detail,
+                    locale
+                  );
+                  const mobileUserLabel =
+                    item.userEmail ||
+                    item.userDisplayName ||
+                    `${t.common.deletedUser} (#${formatShortId(item.userId)})`;
+                  return (
+                    <div key={item.id} className="space-y-2 p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-ink">
                           {getLocalizedAuditEventLabel(item.eventType, locale)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <OutcomeBadge status={item.status} />
-                        </td>
-                        <td className="px-4 py-3">
-                          <p className="text-ink tabular-mono">
-                            {item.ipAddress}
-                          </p>
-                          <p className="text-[11px] text-ink-secondary">
-                            {getLocalizedDeviceLabel(item.deviceLabel, locale)}
-                          </p>
-                        </td>
-                        <td className="max-w-xs px-5 py-3 text-ink-secondary">
-                          <span className="line-clamp-2">
-                            {visibleDetail ?? "--"}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="divide-y divide-hairline md:hidden">
-              {logs.map((item) => {
-                const visibleDetail = getLocalizedAuditDetail(
-                  item.detail,
-                  locale
-                );
-                const mobileUserLabel =
-                  item.userEmail ||
-                  item.userDisplayName ||
-                  `${t.common.deletedUser} (#${formatShortId(item.userId)})`;
-                return (
-                  <div key={item.id} className="space-y-2 p-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-ink">
-                        {getLocalizedAuditEventLabel(item.eventType, locale)}
-                      </span>
-                      <OutcomeBadge status={item.status} />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <Link
-                        href={`/users/${item.userId}`}
-                        className="font-medium text-accent-text hover:underline"
-                      >
-                        {mobileUserLabel}
-                      </Link>
-                      <span className="text-ink-secondary tabular-mono">
-                        {formatDateTime(item.createdAt, clientTimeZone, locale)}
-                      </span>
-                    </div>
-                    <p className="text-xs text-ink-secondary tabular-mono">
-                      {item.ipAddress} ·{" "}
-                      {getLocalizedDeviceLabel(item.deviceLabel, locale)}
-                    </p>
-                    {visibleDetail ? (
-                      <p className="text-xs text-ink-secondary">
-                        {visibleDetail}
+                        </span>
+                        <OutcomeBadge status={item.status} />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <Link
+                          href={`/users/${item.userId}`}
+                          className="font-medium text-accent-text hover:underline"
+                        >
+                          {mobileUserLabel}
+                        </Link>
+                        <span className="text-ink-secondary tabular-mono">
+                          {formatDateTime(
+                            item.createdAt,
+                            clientTimeZone,
+                            locale
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-xs text-ink-secondary tabular-mono">
+                        {item.ipAddress} ·{" "}
+                        {getLocalizedDeviceLabel(item.deviceLabel, locale)}
                       </p>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+                      {visibleDetail ? (
+                        <p className="text-xs text-ink-secondary">
+                          {visibleDetail}
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
 
-            {result ? (
-              <PaginationBar
-                total={result.total}
-                limit={result.limit}
-                offset={result.offset}
-                hasMore={result.hasMore}
-                onPageChange={setOffset}
-                disabled={isLoading}
-              />
-            ) : null}
-          </>
-        )}
-      </Card>
+              {result ? (
+                <CursorPaginationBar
+                  total={result.total}
+                  shownCount={logs.length}
+                  pageNumber={cursor.pageNumber}
+                  hasMore={result.hasMore}
+                  nextCursor={result.nextCursor}
+                  onFirst={cursor.goFirst}
+                  onPrev={cursor.goPrev}
+                  onNext={() => cursor.goNext(result.nextCursor)}
+                  disabled={isLoading}
+                />
+              ) : null}
+            </>
+          )}
+        </Card>
       ) : null}
     </div>
   );

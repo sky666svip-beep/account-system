@@ -64,6 +64,7 @@ export function SecurityAuditLogsPanel({
   const [logs, setLogs] = React.useState<AuditLogItem[]>([]);
   const [total, setTotal] = React.useState(0);
   const [hasMore, setHasMore] = React.useState(false);
+  const [nextCursor, setNextCursor] = React.useState<string | null>(null);
   const [isLoading, setIsLoading] = React.useState(true);
   const [isLoadingMore, setIsLoadingMore] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -75,7 +76,8 @@ export function SecurityAuditLogsPanel({
   const fetchLogs = React.useCallback(
     async (
       targetCategory: AuditEventCategory,
-      offset: number,
+      cursor: string | null,
+      fallbackOffset: number,
       append: boolean
     ) => {
       abortControllerRef.current?.abort();
@@ -94,8 +96,12 @@ export function SecurityAuditLogsPanel({
         const params = new URLSearchParams({
           category: targetCategory,
           limit: String(PAGE_LIMIT),
-          offset: String(offset),
         });
+        if (append && cursor) {
+          params.set("cursor", cursor);
+        } else {
+          params.set("offset", String(fallbackOffset));
+        }
 
         const response = await fetch(
           `/api/account/audit-logs?${params.toString()}`,
@@ -148,6 +154,7 @@ export function SecurityAuditLogsPanel({
         setLogs((prev) => (append ? [...prev, ...nextLogs] : nextLogs));
         setTotal(payload.data.total);
         setHasMore(payload.data.hasMore);
+        setNextCursor(payload.data.nextCursor ?? null);
 
         if (targetCategory === "all" && !append) {
           const recentFailures = nextLogs.filter(
@@ -186,7 +193,7 @@ export function SecurityAuditLogsPanel({
   );
 
   React.useEffect(() => {
-    void fetchLogs(category, 0, false);
+    void fetchLogs(category, null, 0, false);
     return () => {
       abortControllerRef.current?.abort();
     };
@@ -194,16 +201,18 @@ export function SecurityAuditLogsPanel({
 
   const handleSelectCategory = (nextCategory: AuditEventCategory) => {
     if (nextCategory === category) return;
+    setNextCursor(null);
     setCategory(nextCategory);
   };
 
   const handleRefresh = () => {
-    void fetchLogs(category, 0, false);
+    setNextCursor(null);
+    void fetchLogs(category, null, 0, false);
   };
 
   const handleLoadMore = () => {
     if (isLoading || isLoadingMore || !hasMore) return;
-    void fetchLogs(category, logs.length, true);
+    void fetchLogs(category, nextCursor, logs.length, true);
   };
 
   return (

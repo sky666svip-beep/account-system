@@ -1,8 +1,9 @@
 # 现代 SaaS 用户账户门户（50 万级用户规模）架构与实施计划
 
-> **版本演进说明（`v1.0.0` → `v2.0.0`）**
+> **版本演进说明（`v1.0.0` → `v2.0.0` → `v3.0.0`）**
 > - 本文 **第 1～14 节** 完整保留了项目自 V1 单应用门户演进至 `v1.0.0` 通用账户底座封板期间的第一性原理测算、数据库设计及逐阶段验收基线，便于追溯每项架构决策的演进脉络。
-> - 当前仓库已正式升级并封板为 **`v2.0.0` pnpm Monorepo 双端生产架构**（`packages/shared` + `apps/portal` + `apps/admin`）。关于双端 Monorepo 拓扑、独立管理后台、6 表 19 索引数据模型及两轮生产加固封板详情，请直接查阅本文 **[第 15 节](#15-v200-monorepo-双端架构配套后台管理系统与两轮生产加固封板说明)** 与权威根目录文档 [`README.md`](./README.md)。
+> - **第 15 节** 记录了 `v2.0.0` pnpm Monorepo 双端架构、配套管理后台与两轮生产安全加固封板基线。
+> - 当前仓库已正式升级并封板为 **`v3.0.0` 企业级 IAM 与通用账户底座**（9 表 / 25 条 B-Tree + 3 条 `pg_trgm` GIN 索引 / Keyset 游标分页 / OWASP 防公式注入流式导出 / 用户批量治理 / 按需 OAuth 2.0 & OIDC / HMAC-SHA256 + SSRF 防护 Webhook 分发体系 / K8s 探针 + Prometheus 指标 / Playwright 跨端真浏览器 E2E 套件）。详情请直接查阅本文 **[第 16 节](#16-v300-百万级检索合规治理oidcwebhook-外部集成与云原生可观测封板说明)** 与权威根目录文档 [`README.md`](./README.md)。
 
 ## 1. 目标定位与容量第一性原理剖析
 
@@ -462,3 +463,54 @@ V4 不增加任何多余业务功能，聚焦将工程底座升级至**多项目
 3. **三包自动化测试与契约封板基线**：
    - 清理根目录无关残留第三方依赖及非 pnpm 锁文件，全仓 4 份 `package.json` 与 2 份 OpenAPI 3.1.0 契约版本号统一升至 `2.0.0`（修正 `502 MAIL_DELIVERY_FAILED`、补齐 `413 PAYLOAD_TOO_LARGE`、`Set-Cookie`/`Cache-Control`/`Retry-After` 响应头与完整错误码枚举）；
    - 建立 **`packages/shared/tests/` + `apps/portal/tests/` + `apps/admin/tests/`** 三包独立且联动的 Vitest 自动化测试体系（覆盖共享安全/限流/双桶缓存/迁移/清理、双端 API 与 OpenAPI 契约断言、双语词典对称性与并发超管防自锁），全工作区通过 `pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build` 封板门禁。
+
+---
+
+## 16. `v3.0.0` 百万级检索合规治理、OIDC/Webhook 外部集成与云原生可观测封板说明
+
+在 `v2.0.0` 稳健的双端 Monorepo 底座之上，`v3.0.0` 面向**企业级 IAM 外部集成**、**百万级检索与合规审计治理**以及**云原生可观测与全自动浏览器回归**完成全面能力跃升，全仓 4 份 `package.json` 与双端 OpenAPI 3.1.0 契约统一升级封板为 **`3.0.0`**。
+
+### 16.1 数据库 9 表演进（`0004` + `0005`）与百万级检索优化
+
+1. **新增 3 张核心表（迁移 `0004_vengeful_jetstream.sql`）**：
+   - `user_identities`：承载门户 OAuth 2.0 / OIDC 外部身份绑定，建立复合唯一索引 `user_identities_provider_account_uidx (provider, provider_account_id)` 与 `user_identities_user_idx (user_id)`；
+   - `webhook_endpoints`：存储事件订阅端点、AES-256-GCM 加密密钥密文、前 14 位脱敏前缀、事件列表、超时与重试策略；
+   - `webhook_deliveries`：持久化事件投递状态机（`pending` / `retrying` / `delivered` / `dead_letter`）、尝试次数、下次重试时间 `next_attempt_at`、HTTP 状态码与耗时，配备复合重试队列索引 `webhook_deliveries_retry_queue_idx (status, next_attempt_at)`。
+2. **`pg_trgm` GIN 三元组索引（迁移 `0005_pg_trgm_gin_indexes.sql`）**：
+   - 在真实 PostgreSQL 19 启用 `pg_trgm` 扩展并为 `users(email)`、`users(display_name)`、`security_audit_logs(ip_address)` 创建 3 条 GIN 索引，将百万级 `%keyword%` 模糊检索从全表扫描优化为索引扫描；
+   - `migrate.ts` 在 PGlite 单机/测试模式下自动使用 `SAVEPOINT` 优雅跳过 `pg_trgm`，保持零外部依赖单测畅通；`db:bench` 同步扩展 2 条 `pg_trgm` GIN 压测用例；`db:cleanup` 同步覆盖第 5 张表（超期 `delivered` / `dead_letter` Webhook 投递记录清理）。
+3. **复合全序 Keyset 游标分页（`@account-system/shared/pagination`）**：
+   - 新增纯 Edge/Browser 安全的 `encodeKeysetCursor` / `decodeKeysetCursor`（非法游标或排序维度失配统一返回 `400 INVALID_CURSOR`）；
+   - 门户 `GET /api/account/audit-logs` 与后台 4 大列表接口（`/api/admin/users`、`/api/admin/audit-logs`、`/api/admin/admin-logs`、`/api/admin/admins`）全量支持 `cursor` / `nextCursor`（妥善处理 `users.lastLoginAt` 的 `NULLS LAST` 边界），突破 `offset <= 10,000` 天花板并 100% 兼容旧 `offset` 参数，后台列表前端统一升级为游标栈翻页。
+
+### 16.2 合规流式导出与后台批量治理
+
+1. **OWASP 防 CSV 公式注入流式导出（`@account-system/shared/export`）**：
+   - 交付 `UTF8_BOM`、`escapeCsvCell`（中和原始值或去前导空白后以 `=`、`+`、`-`、`@`、`\t`、`\r` 开头的公式注入载荷 + RFC 4180 引号转义）、`formatCsvRow`、`formatJsonlLine` 与 `O(1)` 内存背压流式引擎 `createBatchedExportStream`（`batchSize: 500`、`maxRows: 50,000`）；
+   - 新增 `GET /api/admin/audit-logs/export?format=csv|jsonl` 与 `GET /api/admin/admin-logs/export?format=csv|jsonl`，前置每管理员每 5 分钟 10 次独立滑动窗口防拖库限流，强制落盘 `audit_logs_exported` 管理员操作审计并在前台 `/audit-logs` 与 `/admin-logs` 筛选栏提供一键流式下载按钮。
+2. **后台用户批量治理（Bulk Governance）**：
+   - 新增 `POST /api/admin/users/batch-status` 与 `POST /api/admin/users/batch-revoke-sessions`（支持 `1～100` 去重 UUID）；
+   - 在单个 `db.transaction` 内完成状态变更、递增 `session_version` 与吊销全端 `user_sessions`，提交后并发 `Promise.allSettled` 批量清门户资料缓存、批量写 `{prefix}:revoked:{jti}` 黑名单、失效概览缓存、非阻断派发 Webhook 事件并写入双侧审计；
+   - `/users` 页面升级多选复选框与批量操作工具条（带 `ConfirmDialog` 二次确认与操作备注）。
+
+### 16.3 按需 OAuth 2.0 / OIDC 与标准化 Webhook 事件分发体系
+
+1. **通用 OAuth 2.0 / OIDC 第三方登录骨架（`apps/portal` + `arctic`）**：
+   - 环境变量按需开关 GitHub、Google 与通用企业 OIDC（支持标准 Discovery 与自定义端点覆盖），未配置时零 UI 噪声、零启动报错；
+   - 实现 PKCE S256 + 短期 HttpOnly HMAC 防篡改 `oauth_state` Cookie，严格执行「仅 `emailVerified === true` 方可安全合并同邮箱活跃账户」防劫持策略、纯 OAuth 账户不可验证哨兵密码拒密登录，以及解绑最后登录方式防自锁拦截（`400 CANNOT_UNLINK_LAST_AUTH_METHOD`）；
+   - 新增 5 个门户 OAuth/Identities 路由，完善 `/login` `/register` 按需第三方按钮、门户 `/dashboard/security` 外部身份管理面板与后台 `/users/[userId]` 只读外部身份卡片。
+2. **Webhook 全链路引擎（`@account-system/shared/webhooks` + `apps/admin` `/webhooks` 控制台）**：
+   - 内置 11 类零业务耦合通用账户事件（支持 `"*"` 通配订阅），门户与后台全部关键账户写操作均以容错非阻断方式接入 `dispatchAccountEvent`；
+   - 安全三防线：AES-256-GCM 静态加密端点密钥（`WEBHOOK_ENCRYPTION_KEY`，支持一次性揭示与轮换）、HMAC-SHA256 防重放签名与 `verifyWebhookSignature` 常量时间验签（300s 窗口）、`assertSafeWebhookUrl` DNS 全量解析防内网/回环/云元数据 SSRF 与禁止重定向（`400 WEBHOOK_URL_FORBIDDEN`）；
+   - 投递韧性与运维：指数退避 + Full Jitter 自动重试、死信队列与独立消费进程 `pnpm webhook:worker`（PG 模式 `FOR UPDATE SKIP LOCKED` 120s 租约，同步支持 `--once` 单轮模式与 Docker Compose `profiles: ["worker"]`）；
+   - 后台新增 8 个 Webhook 管理端点（RBAC 权限 `webhooks:read` / `webhooks:write`）与瑞士极简 `/webhooks` 控制台页（增删改、一次性明文密钥弹窗、轮换密钥、同步「测试 Ping」探测、投递历史筛选与手动重投）。
+
+### 16.4 云原生可观测性、Playwright 跨端 E2E 与工程封板基线
+
+1. **K8s 探针与 Prometheus 指标（`@account-system/shared/observability`）**：
+   - 双端统一新增 `GET /api/live`（零外部 I/O 存活探针）、`GET /api/ready`（实时 DB/Redis 就绪探针，双端 `Dockerfile` 与 `docker-compose.yml` `HEALTHCHECK` 同步升级指向 `/api/ready`）与受 `METRICS_BEARER_TOKEN` 保护的 `GET /api/metrics`（未配默认返回 `404 METRICS_DISABLED` 防裸奔，已配执行 `timingSafeEqual` Bearer 鉴权并暴露归一化路由后的 HTTP/认证/限流/Webhook 全量指标）；
+   - 后台 `/system` 页面同步升级展示全 9 表体量（含死信计数）、Webhook 投递保留天数与云原生探针/指标开启状态；`preflight.ts` 新增 `WEBHOOK_ALLOW_PRIVATE_URLS_IN_PRODUCTION` 与 `WEBHOOK_ENCRYPTION_KEY_WEAK` 预检项。
+2. **Playwright 跨端全自动真浏览器 E2E 套件与双段 CI**：
+   - 交付 `playwright.config.ts` 与 `e2e/`（`portal-and-probes.spec.ts`、`admin-governance-and-webhooks.spec.ts`），支持直连已启动服务（`E2E_SKIP_WEBSERVER=1`）、Standalone 生产构建（`E2E_USE_STANDALONE=1`）及自动拉起双端服务，真浏览器端到端实测探针/指标鉴权、明暗/中英文刷新无闪烁 0 错误、后台代建公式载荷用户 → 门户登录 → 批量禁用实时踢出无死循环 → CSV BOM/防公式注入与 JSONL 流式导出 → 本地临时接收端真实 `verifyWebhookSignature` 验签（及未放行私有地址时的 SSRF 拦截）；
+   - `.github/workflows/ci.yml` 在 `verify` job 之后扩展独立 `e2e` job（挂载 `postgres:19-alpine` + `redis:7-alpine` 服务容器，运行迁移、种子、Standalone 构建与 `pnpm test:e2e`，失败自动留存 `playwright-report/` 与 `test-results/`）；
+   - `scripts/init-project.mjs` 升级自动生成独立 32 字节 `WEBHOOK_ENCRYPTION_KEY` 与 32 字节 `METRICS_BEARER_TOKEN`，并保持既有 CLI 参数 100% 向后兼容；双端 OpenAPI 3.1.0 契约升级至 `3.0.0`（门户 21 路由 / 22 端点，后台 35 路由 / 40 端点）。

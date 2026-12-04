@@ -1032,6 +1032,7 @@ describe("@account-system/shared 校验策略、工具函数、预检与配置�
     expect(prodConfig.serverExternalPackages).toEqual([
       "@node-rs/argon2",
       "@electric-sql/pglite",
+      "prom-client",
       "nodemailer",
     ]);
     expect(

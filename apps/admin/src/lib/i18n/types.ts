@@ -2,8 +2,10 @@ import type {
   AdminRole,
   AuditEventCategory,
   AuditEventType,
-  BuiltinAdminAuditAction,
-  BuiltinAdminAuditTargetType,
+  ExtendedAdminAuditAction,
+  ExtendedAdminAuditTargetType,
+  WebhookDeliveryStatus,
+  WebhookEventType,
 } from "@account-system/shared/types";
 
 export const SUPPORTED_LOCALES = ["zh", "en"] as const;
@@ -26,7 +28,9 @@ export type PreflightCodeKey =
   | "ALLOWED_ORIGINS_INVALID"
   | "DEMO_MODE_ENABLED_IN_PRODUCTION"
   | "ADMIN_DEMO_MODE_ENABLED_IN_PRODUCTION"
-  | "SMTP_PASS_PLACEHOLDER";
+  | "SMTP_PASS_PLACEHOLDER"
+  | "WEBHOOK_ALLOW_PRIVATE_URLS_IN_PRODUCTION"
+  | "WEBHOOK_ENCRYPTION_KEY_WEAK";
 
 export interface AdminDictionary {
   readonly common: {
@@ -49,8 +53,20 @@ export interface AdminDictionary {
     readonly none: string;
     readonly prevPage: string;
     readonly nextPage: string;
+    readonly firstPage: string;
     readonly pageSummary: string;
+    readonly cursorPageSummary: string;
     readonly totalCount: string;
+    readonly exportCsv: string;
+    readonly exportJsonl: string;
+    readonly exporting: string;
+    readonly exportSuccessToast: string;
+    readonly delete: string;
+    readonly deleting: string;
+    readonly enabled: string;
+    readonly disabled: string;
+    readonly verified: string;
+    readonly unverified: string;
     readonly menu: string;
     readonly languageToggleAria: string;
     readonly languageToggleTitle: string;
@@ -102,6 +118,7 @@ export interface AdminDictionary {
     readonly auditLogs: string;
     readonly admins: string;
     readonly adminLogs: string;
+    readonly webhooks: string;
     readonly system: string;
     readonly profile: string;
     readonly openNav: string;
@@ -165,6 +182,15 @@ export interface AdminDictionary {
       readonly avatarUrlInvalid: string;
       readonly reasonTooLong: string;
       readonly roleRequired: string;
+      readonly webhookNameRequired: string;
+      readonly webhookNameTooLong: string;
+      readonly webhookUrlRequired: string;
+      readonly webhookUrlInvalid: string;
+      readonly webhookUrlTooLong: string;
+      readonly webhookEventsRequired: string;
+      readonly webhookDescriptionTooLong: string;
+      readonly webhookTimeoutRange: string;
+      readonly webhookRetriesRange: string;
     };
   };
   readonly overview: {
@@ -237,6 +263,21 @@ export interface AdminDictionary {
     readonly toggleStatusDescEnable: string;
     readonly toggleStatusDescDisable: string;
     readonly toggleStatusSuccess: string;
+    readonly selectAllPage: string;
+    readonly selectUserAria: string;
+    readonly bulkSelectedCount: string;
+    readonly bulkEnableAction: string;
+    readonly bulkDisableAction: string;
+    readonly bulkRevokeAction: string;
+    readonly bulkClearSelection: string;
+    readonly bulkConfirmEnableTitle: string;
+    readonly bulkConfirmEnableDesc: string;
+    readonly bulkConfirmDisableTitle: string;
+    readonly bulkConfirmDisableDesc: string;
+    readonly bulkConfirmRevokeTitle: string;
+    readonly bulkConfirmRevokeDesc: string;
+    readonly bulkStatusResultToast: string;
+    readonly bulkRevokeResultToast: string;
   };
   readonly userDetail: {
     readonly backToUsers: string;
@@ -293,6 +334,18 @@ export interface AdminDictionary {
     readonly auditLogsSubtitle: string;
     readonly auditLogsEmpty: string;
     readonly viewUserAuditLogs: string;
+    readonly identitiesTitle: string;
+    readonly identitiesSubtitle: string;
+    readonly identitiesEmpty: string;
+    readonly colProvider: string;
+    readonly colExternalId: string;
+    readonly colProviderEmail: string;
+    readonly colLinkedAt: string;
+    readonly providerLabels: {
+      readonly github: string;
+      readonly google: string;
+      readonly oidc: string;
+    };
   };
   readonly auditLogs: {
     readonly title: string;
@@ -326,6 +379,7 @@ export interface AdminDictionary {
     readonly matrixCapabilities: {
       readonly viewMetricsAndLogs: string;
       readonly manageUsersAndSessions: string;
+      readonly manageWebhooks: string;
       readonly manageAdminsAndRbac: string;
       readonly triggerDataCleanup: string;
       readonly manageOwnProfile: string;
@@ -380,8 +434,99 @@ export interface AdminDictionary {
     readonly colDetail: string;
     readonly emptyTitle: string;
     readonly emptyDesc: string;
-    readonly actions: Record<BuiltinAdminAuditAction, string>;
-    readonly targetTypes: Record<BuiltinAdminAuditTargetType, string>;
+    readonly actions: Record<ExtendedAdminAuditAction, string>;
+    readonly targetTypes: Record<ExtendedAdminAuditTargetType, string>;
+  };
+  readonly webhooks: {
+    readonly title: string;
+    readonly subtitle: string;
+    readonly createButton: string;
+    readonly emptyTitle: string;
+    readonly emptyDesc: string;
+    readonly colEndpoint: string;
+    readonly colSecret: string;
+    readonly colEvents: string;
+    readonly colStatus: string;
+    readonly colPolicy: string;
+    readonly allEventsBadge: string;
+    readonly policyTimeout: string;
+    readonly policyRetries: string;
+    readonly actionEdit: string;
+    readonly actionEnable: string;
+    readonly actionDisable: string;
+    readonly actionRotateSecret: string;
+    readonly actionTestPing: string;
+    readonly actionDeliveries: string;
+    readonly actionDelete: string;
+    readonly testingPing: string;
+    readonly createModalTitle: string;
+    readonly createModalDesc: string;
+    readonly editModalTitle: string;
+    readonly editModalDesc: string;
+    readonly fieldName: string;
+    readonly fieldNamePlaceholder: string;
+    readonly fieldUrl: string;
+    readonly fieldUrlPlaceholder: string;
+    readonly fieldUrlHint: string;
+    readonly fieldDescription: string;
+    readonly fieldDescriptionPlaceholder: string;
+    readonly fieldEvents: string;
+    readonly fieldAllEventsOption: string;
+    readonly fieldAllEventsHint: string;
+    readonly fieldStatus: string;
+    readonly fieldTimeoutMs: string;
+    readonly fieldTimeoutHint: string;
+    readonly fieldMaxRetries: string;
+    readonly fieldMaxRetriesHint: string;
+    readonly createSuccessToast: string;
+    readonly updateSuccessToast: string;
+    readonly deleteSuccessToast: string;
+    readonly toggleSuccessToast: string;
+    readonly confirmDeleteTitle: string;
+    readonly confirmDeleteDesc: string;
+    readonly confirmRotateTitle: string;
+    readonly confirmRotateDesc: string;
+    readonly rotateSubmit: string;
+    readonly rotateSuccessToast: string;
+    readonly confirmToggleEnableTitle: string;
+    readonly confirmToggleEnableDesc: string;
+    readonly confirmToggleDisableTitle: string;
+    readonly confirmToggleDisableDesc: string;
+    readonly secretModalTitleCreated: string;
+    readonly secretModalTitleRotated: string;
+    readonly secretModalDesc: string;
+    readonly secretModalWarning: string;
+    readonly secretModalEndpointLabel: string;
+    readonly secretModalSecretLabel: string;
+    readonly secretModalAcknowledge: string;
+    readonly secretCopiedToast: string;
+    readonly pingSuccessToast: string;
+    readonly pingFailureToast: string;
+    readonly pingResultTitle: string;
+    readonly pingStatusLabel: string;
+    readonly pingHttpStatusLabel: string;
+    readonly pingDurationLabel: string;
+    readonly pingErrorLabel: string;
+    readonly deliveriesTitle: string;
+    readonly deliveriesDesc: string;
+    readonly deliveriesStatusFilter: string;
+    readonly deliveriesEmptyTitle: string;
+    readonly deliveriesEmptyDesc: string;
+    readonly deliveriesColTime: string;
+    readonly deliveriesColEvent: string;
+    readonly deliveriesColStatus: string;
+    readonly deliveriesColAttempts: string;
+    readonly deliveriesColHttp: string;
+    readonly deliveriesColDuration: string;
+    readonly deliveriesColNextAttempt: string;
+    readonly deliveriesColError: string;
+    readonly retryAction: string;
+    readonly retryingAction: string;
+    readonly retrySuccessToast: string;
+    readonly retryFailedToast: string;
+    readonly deliveryErrorFallback: string;
+    readonly deliveryStatuses: Record<WebhookDeliveryStatus, string>;
+    readonly events: Record<WebhookEventType, string>;
   };
   readonly system: {
     readonly title: string;
@@ -402,7 +547,11 @@ export interface AdminDictionary {
     readonly tableAdminUsers: string;
     readonly tableAdminSessions: string;
     readonly tableAdminAuditLogs: string;
+    readonly tableUserIdentities: string;
+    readonly tableWebhookEndpoints: string;
+    readonly tableWebhookDeliveries: string;
     readonly activeSessionsTag: string;
+    readonly deadLetterTag: string;
     readonly runtimeTitle: string;
     readonly runtimeSubtitle: string;
     readonly nodeVersion: string;
@@ -411,6 +560,15 @@ export interface AdminDictionary {
     readonly sessionRetention: string;
     readonly auditLogRetention: string;
     readonly adminAuditLogRetention: string;
+    readonly webhookDeliveryRetention: string;
+    readonly cloudEndpointsTitle: string;
+    readonly cloudEndpointsSubtitle: string;
+    readonly probeLiveLabel: string;
+    readonly probeReadyLabel: string;
+    readonly probeMetricsLabel: string;
+    readonly probeAlwaysOn: string;
+    readonly probeMetricsEnabled: string;
+    readonly probeMetricsDisabled: string;
     readonly preflightTitle: string;
     readonly preflightSubtitle: string;
     readonly preflightPassed: string;
@@ -434,6 +592,7 @@ export interface AdminDictionary {
     readonly cleanupDeletedAuditLogs: string;
     readonly cleanupDeletedAdminSessions: string;
     readonly cleanupDeletedAdminAuditLogs: string;
+    readonly cleanupDeletedWebhookDeliveries: string;
     readonly cleanupTruncatedHint: string;
     readonly cleanupSuperAdminOnly: string;
   };

@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   AlertTriangle,
@@ -11,7 +11,11 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { formatMessage, getLocalizedApiError } from "@/lib/i18n";
-import type { ActiveSessionsResult, ApiResponse } from "@account-system/shared/types";
+import type {
+  ActiveSessionsResult,
+  ApiResponse,
+  UserIdentitiesResult,
+} from "@account-system/shared/types";
 import { useLocale } from "@/components/layout/LocaleProvider";
 import { useDashboardAccount } from "@/components/dashboard/DashboardAccountContext";
 import { ActiveSessionsPanel } from "@/components/dashboard/ActiveSessionsPanel";
@@ -19,16 +23,18 @@ import {
   ChangePasswordForm,
   ChangePasswordSkeleton,
 } from "@/components/dashboard/ChangePasswordForm";
+import { LinkedIdentitiesPanel } from "@/components/dashboard/LinkedIdentitiesPanel";
 import {
   SecurityAuditLogsPanel,
   type AuditLogSummary,
 } from "@/components/dashboard/SecurityAuditLogsPanel";
-import { Badge } from "@account-system/shared/ui";
-import { Button } from "@account-system/shared/ui";
-import { Card } from "@account-system/shared/ui";
+import { Badge, Button, Card } from "@account-system/shared/ui";
+import { useToast } from "@/components/ui/Toast";
 
-export default function SecurityPage() {
+function SecurityPageContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const toast = useToast();
   const { locale, t } = useLocale();
   const numberLocale = locale === "en" ? "en-US" : "zh-CN";
   const { account, isLoading, error, refreshAccount } = useDashboardAccount();
@@ -42,6 +48,17 @@ export default function SecurityPage() {
     React.useState<ActiveSessionsResult | null>(null);
   const [sessionsLoading, setSessionsLoading] = React.useState(true);
   const [sessionsError, setSessionsError] = React.useState<string | null>(null);
+
+  const [identitiesData, setIdentitiesData] =
+    React.useState<UserIdentitiesResult | null>(null);
+  const [identitiesLoading, setIdentitiesLoading] = React.useState(true);
+  const [identitiesError, setIdentitiesError] = React.useState<string | null>(
+    null
+  );
+
+  const [oauthBannerError, setOauthBannerError] = React.useState<string | null>(
+    null
+  );
   const [auditRefreshKey, setAuditRefreshKey] = React.useState(0);
   const [auditSummary, setAuditSummary] = React.useState<AuditLogSummary>({
     total: 0,
@@ -50,6 +67,7 @@ export default function SecurityPage() {
   });
 
   const sessionsAbortRef = React.useRef<AbortController | null>(null);
+  const identitiesAbortRef = React.useRef<AbortController | null>(null);
 
   const fetchSessions = React.useCallback(async () => {
     sessionsAbortRef.current?.abort();
@@ -116,18 +134,123 @@ export default function SecurityPage() {
     }
   }, [router]);
 
+  const fetchIdentities = React.useCallback(async () => {
+    identitiesAbortRef.current?.abort();
+    const controller = new AbortController();
+    identitiesAbortRef.current = controller;
+
+    setIdentitiesLoading(true);
+    setIdentitiesError(null);
+
+    try {
+      const response = await fetch("/api/account/identities", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) return;
+
+      if (response.status === 401) {
+        router.replace("/login");
+        router.refresh();
+        return;
+      }
+
+      let payload: ApiResponse<UserIdentitiesResult> | null = null;
+      try {
+        payload = (await response.json()) as ApiResponse<UserIdentitiesResult>;
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.name === "AbortError") {
+          return;
+        }
+        payload = null;
+      }
+
+      if (controller.signal.aborted) return;
+
+      if (!response.ok || !payload || !payload.ok) {
+        setIdentitiesError(
+          payload && !payload.ok
+            ? getLocalizedApiError(
+                payload.error.code,
+                payload.error.message,
+                localeRef.current
+              )
+            : dictRef.current.security.loadIdentitiesError
+        );
+        return;
+      }
+
+      setIdentitiesData(payload.data);
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      setIdentitiesError(dictRef.current.common.networkError);
+    } finally {
+      if (identitiesAbortRef.current === controller) {
+        setIdentitiesLoading(false);
+      }
+    }
+  }, [router]);
+
   React.useEffect(() => {
     if (!account) return;
     void fetchSessions();
+    void fetchIdentities();
     return () => {
       sessionsAbortRef.current?.abort();
+      identitiesAbortRef.current?.abort();
     };
-  }, [account, fetchSessions]);
+  }, [account, fetchSessions, fetchIdentities]);
+
+  // 处理第三方绑定回调回跳的状态查询参数（?oauth_linked= / ?oauth_error=）
+  const oauthLinkedParam = searchParams.get("oauth_linked");
+  const oauthErrorParam = searchParams.get("oauth_error");
+
+  React.useEffect(() => {
+    if (!oauthLinkedParam && !oauthErrorParam) return;
+
+    if (oauthLinkedParam) {
+      const displayName =
+        oauthLinkedParam === "github"
+          ? "GitHub"
+          : oauthLinkedParam === "google"
+            ? "Google"
+            : oauthLinkedParam.toUpperCase();
+      toast.success(
+        formatMessage(dictRef.current.security.identitiesLinkedToast, {
+          provider: displayName,
+        })
+      );
+      setOauthBannerError(null);
+      void fetchIdentities();
+      setAuditRefreshKey((prev) => prev + 1);
+    }
+
+    if (oauthErrorParam) {
+      const localizedError = getLocalizedApiError(
+        oauthErrorParam,
+        "",
+        localeRef.current
+      );
+      setOauthBannerError(localizedError);
+      toast.error(localizedError);
+    }
+
+    router.replace("/dashboard/security");
+  }, [oauthLinkedParam, oauthErrorParam, router, toast, fetchIdentities]);
 
   const handleSecurityMutated = React.useCallback(() => {
     void fetchSessions();
+    void fetchIdentities();
     setAuditRefreshKey((prev) => prev + 1);
-  }, [fetchSessions]);
+  }, [fetchSessions, fetchIdentities]);
 
   const handleAuditSummaryChange = React.useCallback(
     (summary: AuditLogSummary) => {
@@ -187,6 +310,11 @@ export default function SecurityPage() {
 
   const totalActive = sessionsData?.totalActive ?? 0;
   const sessionVersion = sessionsData?.sessionVersion ?? 1;
+  const shouldShowIdentitiesSection =
+    Boolean(identitiesError) ||
+    (identitiesData !== null &&
+      (identitiesData.identities.length > 0 ||
+        identitiesData.availableProviders.length > 0));
 
   return (
     <div className="space-y-8">
@@ -205,6 +333,25 @@ export default function SecurityPage() {
           <span>{t.security.statProtectionAlgo}</span>
         </Badge>
       </div>
+
+      {oauthBannerError ? (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-md border border-danger-border bg-danger-soft px-4 py-3 text-xs leading-relaxed text-danger-text"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{oauthBannerError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOauthBannerError(null)}
+            className="shrink-0 text-xs font-medium underline hover:opacity-80"
+          >
+            {t.common.close}
+          </button>
+        </div>
+      ) : null}
 
       {/* 顶部安全态势摘要栏（3 列响应式卡片） */}
       <section aria-label={t.security.pageTitle} className="space-y-3">
@@ -332,6 +479,23 @@ export default function SecurityPage() {
         />
       </section>
 
+      {shouldShowIdentitiesSection ? (
+        <section
+          id="identities"
+          aria-label={t.security.identitiesTitle}
+          className="scroll-mt-20 border-t border-hairline pt-8"
+        >
+          <LinkedIdentitiesPanel
+            data={identitiesData}
+            isLoading={identitiesLoading}
+            error={identitiesError}
+            timezone={account.timezone}
+            onRefresh={() => void fetchIdentities()}
+            onMutated={handleSecurityMutated}
+          />
+        </section>
+      ) : null}
+
       <section
         id="password"
         aria-label={t.security.passwordTitle}
@@ -339,6 +503,7 @@ export default function SecurityPage() {
       >
         <ChangePasswordForm
           account={account}
+          hasPassword={identitiesData?.hasPassword ?? true}
           onSuccess={handleSecurityMutated}
         />
       </section>
@@ -355,5 +520,28 @@ export default function SecurityPage() {
         />
       </section>
     </div>
+  );
+}
+
+function SecurityPageFallback() {
+  const { t } = useLocale();
+  return (
+    <div className="space-y-8" aria-busy="true" aria-label={t.common.loading}>
+      <div className="space-y-2">
+        <div className="h-7 w-32 animate-pulse rounded bg-surface-subtle" />
+        <div className="h-4 w-80 max-w-full animate-pulse rounded bg-surface-subtle" />
+      </div>
+      <div className="border-t border-hairline pt-8">
+        <ChangePasswordSkeleton />
+      </div>
+    </div>
+  );
+}
+
+export default function SecurityPage() {
+  return (
+    <React.Suspense fallback={<SecurityPageFallback />}>
+      <SecurityPageContent />
+    </React.Suspense>
   );
 }

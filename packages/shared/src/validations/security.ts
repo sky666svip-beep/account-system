@@ -104,6 +104,10 @@ export const auditLogQuerySchema = z.object({
     emptyToUndefined,
     z.enum(AUDIT_EVENT_CATEGORIES).default("all")
   ),
+  cursor: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().max(512, "游标格式无效").optional()
+  ),
 });
 
 export type AuditLogQueryInput = z.infer<typeof auditLogQuerySchema>;

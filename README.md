@@ -1,10 +1,10 @@
-# 现代 SaaS 账户基础设施 Monorepo（用户门户 + 配套管理后台） · `v2.0.0`
+# 现代 SaaS 账户基础设施 Monorepo（企业级 IAM 与通用账户底座） · `v3.0.0`
 
-> **生产级封板基线（`v2.0.0`）**：全仓三包（`packages/shared` + `apps/portal` + `apps/admin`）与双端 OpenAPI 3.1.0 契约已完成两轮安全、算法与工程加固并统一升级至 `2.0.0` —— 内置**双桶 `lru-cache` 安全键隔离缓存**、**Redis Lua 双窗口加权滑动窗口限流**、**OTP 原子防重放校验消费**、**共享 Next.js 安全头配置工厂**、**双端 `aud` 隔离与 `pg_advisory_lock` 多副本安全迁移**，以及**三包独立 Vitest 自动化测试闭环**。
+> **企业级封板基线（`v3.0.0`）**：全仓三包（`packages/shared` + `apps/portal` + `apps/admin`）与双端 OpenAPI 3.1.0 契约全面升级至 `3.0.0` —— 在 `v2.0.0` 安全与并发底座之上，完整落地 **`pg_trgm` GIN 百万级模糊检索 + Keyset 游标分页**、**OWASP 防 CSV 公式注入流式导出（CSV / JSONL）**、**后台用户批量治理**、**按需 OAuth 2.0 / 通用 OIDC 第三方登录骨架（基于 `arctic`）**、**HMAC-SHA256 + AES-256-GCM + SSRF 纵深防护 + 指数退避重试 Webhook 事件分发体系**、**Kubernetes `/api/live` `/api/ready` 探针 + Bearer 保护 Prometheus `/api/metrics`**，以及 **Playwright 跨端全自动真浏览器 E2E 套件与双段 CI 流水线**。
 
 面向 **50 万～100 万级注册用户规模** 与 **多项目开箱复用** 设计的现代 SaaS 账户系统双端底座，采用 **pnpm Workspace Monorepo** 统一承载 C 端用户账户门户（`apps/portal`，`:3000`）、配套运营管理后台（`apps/admin`，`:3001`）与共享核心底座（`packages/shared`）。
 
-技术栈：**Next.js 15 (App Router, Standalone) + React 19 + TypeScript 5 + PostgreSQL 19 (Drizzle ORM) + Redis 7 + Tailwind CSS v4**。双端界面一脉相承瑞士极简锐利设计语言（明暗双模式 + 翡翠绿点缀 + 1px 微边框 + 中英文无闪烁双语），后台额外提供 `ADMIN CONSOLE` 等宽微标与角色徽章用于窗口视觉区分。
+技术栈：**Next.js 15 (App Router, Standalone) + React 19 + TypeScript 5 + PostgreSQL 19 (Drizzle ORM + `pg_trgm`) + Redis 7 + Tailwind CSS v4 + `arctic` + `prom-client` + Playwright**。双端界面一脉相承瑞士极简锐利设计语言（明暗双模式 + 翡翠绿点缀 + 1px 微边框 + 中英文无闪烁双语），后台额外提供 `ADMIN CONSOLE` 等宽微标与角色徽章用于窗口视觉区分。
 
 ---
 
@@ -14,48 +14,54 @@
 account-system/
 ├── apps/
 │   ├── portal/                      # @account-system/portal (:3000) —— C 端用户账户门户
-│   │   ├── Dockerfile               # 独立 Next.js Standalone 容器镜像
-│   │   ├── docs/openapi.json        # 门户 OpenAPI 3.1 契约 v2.0.0（13 路由 / 14 端点）
-│   │   ├── tests/                   # 门户认证/会话/安全/原子 OTP 与 OpenAPI 契约测试
+│   │   ├── Dockerfile               # 独立 Next.js Standalone 容器镜像（HEALTHCHECK -> /api/ready）
+│   │   ├── docs/openapi.json        # 门户 OpenAPI 3.1 契约 v3.0.0（21 路由 / 22 端点）
+│   │   ├── tests/                   # 门户认证/OAuth/防劫持/防自锁/Webhook/探针与 OpenAPI 测试
 │   │   └── src/
 │   │       ├── server/sdk.ts        # 下游业务模块稳定服务端复用 SDK 出口
-│   │       └── ...                  # 注册登录、个人工作空间 /dashboard、安全中心 /dashboard/security
+│   │       └── ...                  # 登录注册（按需 OAuth/OIDC）、/dashboard、/dashboard/security（含外部身份）
 │   └── admin/                       # @account-system/admin  (:3001) —— 配套运营管理后台
-│       ├── Dockerfile               # 独立 Next.js Standalone 容器镜像
-│       ├── docs/openapi-admin.json  # 后台 OpenAPI 3.1 契约 v2.0.0（22 路由 / 25 端点）
-│       ├── tests/                   # 后台治理/RBAC/防自锁并发/双语词典与 OpenAPI 契约测试
+│       ├── Dockerfile               # 独立 Next.js Standalone 容器镜像（HEALTHCHECK -> /api/ready）
+│       ├── docs/openapi-admin.json  # 后台 OpenAPI 3.1 契约 v3.0.0（35 路由 / 40 端点）
+│       ├── tests/                   # 后台游标分页/批量治理/流式导出/Webhook 验签/RBAC 与 OpenAPI 测试
 │       └── src/
 │           ├── server/sdk.ts        # 下游业务管理模块稳定服务端 SDK 出口
-│           ├── lib/config/navigation.ts # 声明式控制台侧栏与面包屑导航注册表
-│           └── ...                  # 运营概览、用户管控、安全审计、管理员 RBAC、操作日志、系统监控
+│           ├── lib/config/navigation.ts # 声明式控制台侧栏与面包屑导航注册表（含 /webhooks）
+│           └── ...                  # 概览、用户批量管控、安全审计导出、Webhook 集成、管理员 RBAC、系统监控
 ├── packages/
-│   └── shared/                      # @account-system/shared —— 零预构建共享核心底座 (v2.0.0)
-│       ├── tests/                   # 独立 Vitest 单测套件（shared-core.test.ts + shared-db.test.ts）
+│   └── shared/                      # @account-system/shared —— 零预构建共享核心底座 (v3.0.0)
+│       ├── tests/                   # 独立 Vitest 单测套件（shared-core / shared-db / shared-v3）
 │       └── src/
-│           ├── types/               # [Edge 安全] 双端全量 TypeScript 契约
+│           ├── types/               # [Edge 安全] 双端全量 TypeScript 契约（含 OAuth/Webhook/批量/探针）
 │           ├── utils/               # [Edge 安全] 格式化、跨标签同步、资料完整度、Zod 字段错误解析
-│           ├── validations/         # [Edge 安全] 门户/后台 Zod 校验、RBAC 能力映射、邮箱策略与安全回跳净化
-│           ├── auth/                # jwt.ts [Edge 安全 Web Crypto] + password.ts [Node Argon2id 信号量与排队上限]
-│           ├── config/              # [Node/CJS] 集中环境变量校验、生产预检 preflight、Next 安全头工厂 next-config.cjs
-│           ├── db/                  # [Node] 6 表 Schema、PG 19/PGlite 双引擎、advisory-lock 迁移/seed/cleanup/bench
+│           ├── validations/         # [Edge 安全] 门户/后台 Zod 校验、RBAC 权限映射、Webhook 与安全回跳净化
+│           ├── pagination/          # [Edge 安全] Keyset 游标编解码（encodeKeysetCursor / decodeKeysetCursor）
+│           ├── export/              # [Web Streams 安全] OWASP CSV 公式注入防线与 O(1) 分批流式导出引擎
+│           ├── auth/                # jwt.ts [Edge 安全] + password.ts [Node Argon2id 信号量与排队上限]
+│           ├── config/              # [Node/CJS] 集中环境变量校验、生产预检 preflight、Next 安全头工厂
+│           ├── db/                  # [Node] 9 表 Schema、PG 19/PGlite 双引擎、advisory-lock 迁移/seed/cleanup/bench
 │           ├── cache/               # [Node] Redis 7/双桶 lru-cache、Lua 双窗口滑动窗口限流、原子 CAS 与分布式锁
-│           ├── http/                # [Node] 统一错误边界、完整源 CSRF/Sec-Fetch-Site 守卫、健康探针、脱敏 JSON 日志
+│           ├── http/                # [Node] 统一错误边界（自动指标埋点）、CSRF 守卫、健康探针、脱敏 JSON 日志
+│           ├── webhooks/            # [Node] AES-256-GCM 密文、HMAC-SHA256 签名验签、SSRF 防护、退避分发与 Worker
+│           ├── observability/       # [Node] prom-client 指标注册表、K8s /api/live /api/ready 与 Bearer /api/metrics
 │           ├── ui/                  # [Edge 安全] 瑞士极简原语与水合安全 useClientTimeZone / <LocalizedDateTime />
 │           └── styles/              # swiss-theme.css 共享设计令牌
-├── drizzle/                         # 版本化 SQL 迁移（0000 ~ 0003，覆盖 6 表与 19 条业务/运营/清理索引）
-├── scripts/init-project.mjs         # 下游衍生项目同机零冲突隔离配置与高熵密钥生成脚手架
-├── docker-compose.yml               # PostgreSQL 19 + Redis 7 + Portal + Admin 无冲突多实例编排
-└── .github/workflows/ci.yml         # 全工作区 Lint（含 shared）/ Typecheck / Test / Build 自动化 CI
+├── drizzle/                         # 版本化 SQL 迁移（0000 ~ 0005：9 表、25 条 B-Tree 索引 + 3 条 pg_trgm GIN 索引）
+├── e2e/                             # Playwright 跨端全自动真浏览器 E2E 套件（探针/门户/批量治理/导出/Webhook 验签）
+├── playwright.config.ts             # Playwright 跨端配置（支持直连已启动服务、Standalone 或自动拉起双端）
+├── scripts/init-project.mjs         # 下游衍生项目同机零冲突隔离配置与全套高熵密钥生成脚手架
+├── docker-compose.yml               # PG 19 + Redis 7 + Portal + Admin + 可选 webhook-worker (profile: worker)
+└── .github/workflows/ci.yml         # 双段自动化 CI：verify（Lint/Typecheck/Test/Build）-> e2e（PG19+Redis7 真浏览器）
 ```
 
-### 50 万级容量工程特性
+### 百万级容量与企业级治理特性
 
 | 维度 | 实现方案 |
 | :--- | :--- |
-| **主键与索引** | 全 6 张表统一采用应用层 **UUIDv7** 主键（按时间单调递增，消除 B-Tree 页分裂），并内置 19 条精准业务、运营与清理索引（含 `user_sessions(expires_at)`、`admin_sessions(expires_at)`、`admin_sessions(revoked_at, expires_at)` 与 `security_audit_logs(status, created_at)`） |
-| **高频读卸载** | 双端 Edge Middleware 无状态短效 JWT 守卫（`0` 查库拦截路由）+ Redis 7 Cache-Aside 资料与概览短缓存（随机抖动 TTL 防雪崩） |
-| **高频写削峰** | 活跃会话 `last_active_at` 通过 `{prefix}:sess:touch:{jti}` 与 `{prefix}:admin:sess:touch:{jti}`（TTL `300s`）节流，每设备 5 分钟至多写库一次，削减 99% 写流量 |
-| **密码算力保护** | `@node-rs/argon2` Rust 原生线程池 + 并发信号量（`ARGON2_MAX_CONCURRENCY`，默认 `16`）+ Dummy Hash 防邮箱枚举 |
+| **主键与索引** | 全 9 张表统一采用应用层 **UUIDv7** 主键消除 B-Tree 页分裂，内置 25 条业务/运营/清理 B-Tree 索引 + 3 条 **`pg_trgm` GIN 三元组索引**（`users_email_trgm_idx`、`users_display_name_trgm_idx`、`security_audit_logs_ip_trgm_idx`），加速 `%keyword%` 模糊检索 |
+| **深分页与游标** | 门户审计与后台 4 大列表端点统一支持复合全序 **Keyset 游标分页**（`cursor` / `nextCursor`，妥善处理 `lastLoginAt NULLS LAST`），突破 `offset <= 10,000` 性能天花板且 100% 向后兼容 `offset` |
+| **合规流式导出** | 后台安全审计与操作日志支持 **CSV / JSONL 流式导出**（`createBatchedExportStream` 按背压 500 行/批拉取、上限 50,000 行、`O(1)` 内存）；CSV 首块写入 **UTF-8 BOM** 并对全部单元格执行 **OWASP CSV 公式注入中和**（`=`, `+`, `-`, `@`, `\t`, `\r` 及前导空白绕过均前置单引号 `'`），附带每管理员每 5 分钟 10 次独立滑动窗口限流与强制审计留痕 |
+| **高频读写优化** | 双端 Edge Middleware 无状态短效 JWT 守卫（`0` 查库）+ Redis 7 Cache-Aside 短缓存 + 活跃会话 5 分钟写削峰（削减 99% 写流量）+ Argon2id 并发信号量保护 |
 | **无状态水平扩展** | `portal` 与 `admin` 各自产出独立的 Next.js `output: "standalone"` 容器镜像；支持 `DB_POOL_MAX` 与 `DB_PREPARE=false` 无缝接入 PgBouncer 事务级连接池 |
 
 ---
@@ -70,22 +76,24 @@ cp .env.example .env.local
 ```
 
 > **重要提示（双端并发联调 vs PGlite 限制）**：
-> - **双端并发联调（`pnpm dev` 同时启动门户 `:3000` 与后台 `:3001`）**：强烈推荐使用 **本机 PostgreSQL 19** 或 **Docker Compose**。嵌入式 PGlite 依赖单进程文件独占锁，**不支持**两个独立 Node 进程同时读写同一个 `.data/pglite` 目录；且跨端缓存实时失效需要共享真实 Redis。
-> - **单端零依赖快速试跑与自动化单测**：运行单一应用（`pnpm dev:portal` 或 `pnpm dev:admin`）或执行 `pnpm test`（基于 `pglite://memory`）时，完全支持嵌入式 PGlite + `REDIS_URL="memory"`。
+> - **双端并发联调与 E2E 测试（`pnpm dev` 同时启动门户 `:3000` 与后台 `:3001`）**：必须使用 **本机 PostgreSQL 19** 或 **Docker Compose**。嵌入式 PGlite 依赖单进程文件独占锁，**不支持**两个独立 Node 进程同时读写同一个 `.data/pglite` 目录；且跨端缓存实时失效与 `pg_trgm` GIN 索引需要真实 PostgreSQL 19 + Redis 7。
+> - **单端零依赖快速试跑与自动化单测**：运行单一应用（`pnpm dev:portal` 或 `pnpm dev:admin`）或执行 `pnpm test`（基于 `pglite://memory`）时，完全支持嵌入式 PGlite + `REDIS_URL="memory"`（`migrate.ts` 在 PGlite 模式自动通过 `SAVEPOINT` 跳过 `pg_trgm`）。
 
 ### 模式 A：连接本机 PostgreSQL 19 + Redis 7（推荐双端并发联调）
 
-1. 运行 `pnpm project:init` 一键生成隔离的 `.env.local`（或手工配置 `DATABASE_URL`、`REDIS_URL="redis://127.0.0.1:6379"` 与两份独立高熵密钥 `JWT_SECRET`、`ADMIN_JWT_SECRET`）。
+1. 运行 `pnpm project:init` 一键生成隔离的 `.env.local`（自动产出双独立 JWT 密钥、`WEBHOOK_ENCRYPTION_KEY`、`METRICS_BEARER_TOKEN`、随机库密码与初始超管密码）。
 2. 在本机 PostgreSQL 19 中创建对应 UTF8 数据库。
 3. 执行版本化迁移、初始化种子账号并同时启动双端：
 
 ```bash
 pnpm db:migrate
-pnpm db:seed        # 幂等初始化演示用户（读取 DEMO_USER_*，默认 demo@example.com）与初始超管（读取 ADMIN_INIT_*，默认 admin@example.com）
+pnpm db:seed        # 幂等初始化演示用户（demo@example.com）与初始超管（admin@example.com）
 # 若生产环境仅初始化初始超级管理员：
 # pnpm db:seed:admin
 
 pnpm dev            # 并行启动门户 http://localhost:3000 与管理后台 http://localhost:3001
+# 可选：另开终端启动 Webhook 异步重试消费 Worker
+pnpm webhook:worker
 ```
 
 ### 模式 B：零外部依赖单端快速试跑（PGlite + 内存缓存）
@@ -111,7 +119,7 @@ NEXT_PUBLIC_ADMIN_DEMO_EMAIL="admin@example.com"
 NEXT_PUBLIC_ADMIN_DEMO_PASSWORD="AdminPass123!"
 ```
 
-按需启动**单个**服务（首次启动自动建表并按 `DEMO_USER_*` / `ADMIN_INIT_*` 幂等初始化种子账号）：
+按需启动**单个**服务：
 
 ```bash
 pnpm dev:portal     # 仅启动用户账户门户 http://localhost:3000
@@ -119,100 +127,152 @@ pnpm dev:portal     # 仅启动用户账户门户 http://localhost:3000
 pnpm dev:admin      # 仅启动配套管理后台 http://localhost:3001
 ```
 
-### 模式 C：Docker Compose 一键生产编排（双端 + PG 19 + Redis 7）
+### 模式 C：Docker Compose 一键生产编排（双端 + PG 19 + Redis 7 + 可选 Worker）
 
 ```bash
-# 推荐先用 pnpm project:init 生成独立的 .env（自动含 COMPOSE_PROJECT_NAME、随机库密码与双独立 JWT 密钥）
+# 推荐先用 pnpm project:init 生成独立的 .env（自动含全套高熵随机密钥与多项目隔离名）
 docker compose up -d --build
 
-# 首次部署执行版本化迁移并初始化初始超级管理员
+# 如需同时启动独立的 Webhook 指数退避重试消费 Worker 容器：
+docker compose --profile worker up -d --build
+
+# 首次部署执行版本化迁移（含 pg_trgm GIN 索引）并初始化初始超级管理员
 pnpm db:migrate
 pnpm db:seed:admin
 ```
 
-- 门户入口：`http://localhost:3000`（端口可通过 `PORTAL_PORT` 覆盖）
-- 后台入口：`http://localhost:3001`（端口可通过 `ADMIN_PORT` 覆盖）
-- **无硬编码容器名**：`docker-compose.yml` 全部 4 个服务均不写死 `container_name`，按 `COMPOSE_PROJECT_NAME` 自动隔离容器、网络与数据卷（`pg_data` / `redis_data`），支持同宿主机并行运行多套衍生项目。
-- **PostgreSQL 19 卷规范**：严格遵循 PostgreSQL 18/19+ 官方镜像规范挂载 `pg_data:/var/lib/postgresql`。
-- **容器最小权限隔离**：`portal` 容器仅注入 `JWT_SECRET` 与 SMTP 配置，`admin` 容器仅注入 `ADMIN_JWT_SECRET` 与 `ADMIN_INIT_*`，杜绝横向密钥暴露。
-- **反向代理与 HTTPS Cookie**：位于 Nginx/Cloudflare 后时配置 `TRUST_PROXY="true"`；必要时可通过 `COOKIE_SECURE="true"|"false"` 显式覆盖 Cookie `Secure` 标志（留空时生产环境按请求协议自动判定）。
+- 门户入口：`http://localhost:3000`（`PORTAL_PORT`），容器 `HEALTHCHECK` 指向 `/api/ready`。
+- 后台入口：`http://localhost:3001`（`ADMIN_PORT`），容器 `HEALTHCHECK` 指向 `/api/ready`。
+- **无硬编码容器名**：`docker-compose.yml` 全部服务均不写死 `container_name`，按 `COMPOSE_PROJECT_NAME` 自动隔离容器、网络与数据卷（`pg_data` / `redis_data`）。
+- **PostgreSQL 19 卷规范**：严格挂载 `pg_data:/var/lib/postgresql`。
+- **容器最小权限隔离**：`portal` 独享 `JWT_SECRET` / SMTP / OAuth 凭据，`admin` 独享 `ADMIN_JWT_SECRET` / `ADMIN_INIT_*`，`webhook-worker` 仅注入数据库连接与 `WEBHOOK_ENCRYPTION_KEY`。
 
 ---
 
-## 3. 独立管理员认证与三级 RBAC 权限矩阵
+## 3. 独立管理员认证、三级 RBAC 与批量治理
 
 ### 3.1 物理隔离认证体系
 
-管理后台与 C 端门户采用**完全独立**的身份存储、签名密钥与会话边界，彻底阻断越权复用与同域名 Cookie 串号：
-
 | 隔离维度 | 用户账户门户（`apps/portal`） | 配套管理后台（`apps/admin`） |
 | :--- | :--- | :--- |
-| **数据表** | `users` / `user_sessions` / `security_audit_logs` | `admin_users` / `admin_sessions` / `admin_audit_logs` |
+| **数据表** | `users` / `user_sessions` / `security_audit_logs` / `user_identities` | `admin_users` / `admin_sessions` / `admin_audit_logs` / `webhook_endpoints` / `webhook_deliveries` |
 | **JWT 签名密钥** | `JWT_SECRET` | `ADMIN_JWT_SECRET`（生产预检强制禁止与 `JWT_SECRET` 相同） |
-| **JWT 载荷校验** | `sub` / `ver` / `jti` + `aud="portal"`（拒绝非门户显式受众） | 强制校验 `aud="admin"` 与 `role` 声明（双端 Token 物理隔离互拒） |
+| **JWT 载荷校验** | `sub` / `ver` / `jti` + `aud="portal"` | 强制校验 `aud="admin"` 与 `role` 声明（双端 Token 物理互拒） |
 | **会话 Cookie** | `SESSION_COOKIE_NAME`（默认 `portal_session`） | `ADMIN_SESSION_COOKIE_NAME`（默认 `admin_session`） |
 | **默认有效期** | `JWT_EXPIRES_IN`（默认 `24h`） | `ADMIN_JWT_EXPIRES_IN`（默认 `12h`） |
 | **语言偏好 Cookie** | `NEXT_PUBLIC_LOCALE_COOKIE_NAME`（默认 `portal_locale`） | `NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME`（默认 `admin_locale`） |
 
 ### 3.2 三级 RBAC 角色与权限矩阵
 
-后端受保护接口统一通过 `createAdminAuthApiHandler(..., { permission | allowedRoles })` 在服务端强制鉴权（基于 `@account-system/shared/validations` 中的 `CORE_ADMIN_PERMISSIONS` 与 `hasAdminPermission` 单源驱动，权限不足返回 `403 FORBIDDEN`），前端导航与操作入口同步按角色收敛：
+后端受保护接口统一通过 `createAdminAuthApiHandler(..., { permission | allowedRoles })` 基于 `@account-system/shared/validations` 的 `CORE_ADMIN_PERMISSIONS` 单源驱动鉴权（越权返回 `403 FORBIDDEN`），前端导航与操作按钮同步收敛：
 
-| 业务域 / 操作能力 | 权限键 | `super_admin`（超级管理员） | `admin`（普通管理员） | `auditor`（只读审计员） |
+| 业务域 / 操作能力 | 权限键 | `super_admin` | `admin` | `auditor` |
 | :--- | :--- | :---: | :---: | :---: |
 | 自身登录 / 登出 / 改密 / 自身会话管理 | 已登录 | 允许 | 允许 | 允许 |
 | 运营概览与近 14 日注册趋势查看 | `overview:read` | 允许 | 允许 | 允许 |
-| C 端用户检索、详情、会话与安全日志查看 | `users:read` / `audit:read` | 允许 | 允许 | 允许 |
-| 管理员列表、后台操作审计日志与系统状态查看 | `admins:read` / `system:read` | 允许 | 允许 | 允许 |
-| C 端用户代建、资料编辑、启用/禁用、改密与强踢 | `users:write` | 允许 | 允许 | 拒绝 (`403`) |
+| C 端用户检索、详情（含外部身份）、会话与审计查看/流式导出 | `users:read` / `audit:read` | 允许 | 允许 | 允许 |
+| Webhook 端点列表与投递历史查看 | `webhooks:read` | 允许 | 允许 | 允许 |
+| 管理员列表、后台操作日志查看/流式导出与系统状态查看 | `admins:read` / `system:read` | 允许 | 允许 | 允许 |
+| C 端用户代建、资料编辑、单/批量启停、改密与单/批量强踢 | `users:write` | 允许 | 允许 | 拒绝 (`403`) |
+| Webhook 端点增删改、轮换密钥、测试 Ping 与死信/失败重投 | `webhooks:write` | 允许 | 允许 | 拒绝 (`403`) |
 | 管理员创建、角色调整、启停、重置密码、强制下线 | `admins:write` | 允许 | 拒绝 (`403`) | 拒绝 (`403`) |
-| 手动触发历史过期会话与审计日志分批清理 | `system:write` | 允许 | 拒绝 (`403`) | 拒绝 (`403`) |
+| 手动触发历史过期会话、审计与 Webhook 投递日志分批清理 | `system:write` | 允许 | 拒绝 (`403`) | 拒绝 (`403`) |
 
-### 3.3 防自锁安全不变量
+### 3.3 后台用户批量治理与跨端缓存实时联动
 
-- **禁止自我降权或自我停用**：`PATCH /api/admin/admins/[adminId]` 拦截修改自身角色/状态的请求（`400 CANNOT_MODIFY_SELF_PRIVILEGE`），同时拦截通过管理端接口自我重置密码/自踢全端（引导走 `/api/admin/me/*`）。
-- **最后一位超管保护（事务行锁）**：严禁禁用或降权系统中最后一位处于 `active` 状态的 `super_admin`（事务内 `FOR UPDATE` 锁定防并发竞态，触发返回 `400 LAST_SUPER_ADMIN_PROTECTED`）。
-- **禁止远程踢出当前端**：`DELETE /api/admin/me/sessions/[sessionId]` 拦截当前会话（`400 CANNOT_REVOKE_CURRENT_SESSION`）。
-- **管理员失权即时生效与抗缓存丢失**：管理员被停用、改角色或重置密码时，在事务内递增 `session_version` 并吊销 `admin_sessions`，提交后写入 `{prefix}:admin:revoked:{jti}` 黑名单；后台鉴权联查 `admin_sessions.revoked_at`，即使 Redis 重启也不会复活已吊销令牌。
+- **批量状态更新（`POST /api/admin/users/batch-status`）与批量强踢（`POST /api/admin/users/batch-revoke-sessions`）**：支持单次 `1～100` 个去重用户 UUID，在单个 `db.transaction` 内原子批量更新状态、递增 `session_version` 并吊销全部活跃 `user_sessions`，返回精准的 `updatedCount`/`skippedCount`/`failures` 汇总。
+- **跨端零延迟生效**：事务提交后并发 `Promise.allSettled` 批量 `DEL {prefix}:profile:{userId}` 并写入 `{prefix}:revoked:{jti}` 黑名单、失效概览短缓存、非阻断派发 Webhook 事件（`user.disabled`/`user.enabled`/`user.sessions_revoked`）并落盘双侧审计；被禁用的门户端刷新即触发 `401` 并清除失效 Cookie 平滑跳回 `/login`（无重定向死循环）。
+- **防自锁安全不变量**：继续强制执行禁止自我降权/停用（`400 CANNOT_MODIFY_SELF_PRIVILEGE`）、事务行锁 `FOR UPDATE` 保护最后一位活跃 `super_admin`（`400 LAST_SUPER_ADMIN_PROTECTED`）以及禁止远程踢出本人当前会话（`400 CANNOT_REVOKE_CURRENT_SESSION`）。
 
 ---
 
-## 4. 跨端 Redis 缓存实时联动失效机制
+## 4. 企业级外部集成：OAuth 2.0 / OIDC 与 Webhook 事件分发
 
-`apps/portal` 与 `apps/admin` 通过连接同一 Redis 实例并配置相同的 `CACHE_KEY_PREFIX`（默认 `acct`），在逻辑隔离各自键空间的同时实现**零延迟跨端治理联动**：
+### 4.1 通用 OAuth 2.0 / OIDC 按需第三方登录（`apps/portal`）
 
-```text
-Redis Key 命名空间划分（{prefix} = CACHE_KEY_PREFIX，默认 acct）
-├── 门户空间
-│   ├── {prefix}:profile:{userId}        # C 端用户资料 Cache-Aside 缓存（TTL 120~180s，缩窗降低失效延迟）
-│   ├── {prefix}:revoked:{jti}           # C 端已吊销会话 JTI 黑名单（TTL 与 Token 剩余生命对齐）
-│   └── {prefix}:sess:touch:{jti}        # C 端活跃时间写削峰键（TTL 300s）
-└── 后台空间
-    ├── {prefix}:admin:revoked:{jti}     # 管理员已吊销会话黑名单
-    ├── {prefix}:admin:sess:touch:{jti}  # 管理员活跃时间写削峰键
-    └── {prefix}:admin:stats:*           # 运营概览与系统表行数短缓存（15~30s）
+基于轻量零冗余库 `arctic` 实现标准授权码流（**PKCE S256 + 短期 HttpOnly HMAC 防篡改 `oauth_state` Cookie**），严格遵循「**环境变量按需开关**」设计 —— 未配置任何提供商时，`GET /api/auth/oauth/providers` 返回 `[]`，登录/注册页保持纯粹极简，零 UI 噪声、零启动报错：
+
+| 提供商 | 必需环境变量 | 回调地址（Callback URL） |
+| :--- | :--- | :--- |
+| **GitHub** | `OAUTH_GITHUB_CLIENT_ID`、`OAUTH_GITHUB_CLIENT_SECRET` | `{APP_BASE_URL}/api/auth/oauth/github/callback` |
+| **Google** | `OAUTH_GOOGLE_CLIENT_ID`、`OAUTH_GOOGLE_CLIENT_SECRET` | `{APP_BASE_URL}/api/auth/oauth/google/callback` |
+| **通用企业 OIDC**（Keycloak / Okta / Auth0 / Authing / Entra ID） | `OAUTH_OIDC_ISSUER`、`OAUTH_OIDC_CLIENT_ID`、`OAUTH_OIDC_CLIENT_SECRET`（可选 `OAUTH_OIDC_NAME`、`OAUTH_OIDC_CODE` 默认 `oidc` 及手动端点覆盖） | `{APP_BASE_URL}/api/auth/oauth/{code}/callback` |
+
+- **防账户劫持安全合并规则**：首次登录遇到同邮箱存量活跃用户时，**仅当外部 IdP 明确声明 `emailVerified === true`** 才自动关联，杜绝未验证邮箱劫持他人账号；纯 OAuth 新建账号写入不可验证哨兵哈希（`!oauth-only`），拒绝密码登录直至用户设置密码。
+- **解绑防自锁保护**：用户在 `/dashboard/security` 管理已关联外部身份，调用 `DELETE /api/account/identities/[identityId]` 时强制校验「存在可用密码或至少剩余 1 个其他外部身份」，否则拦截返回 `400 CANNOT_UNLINK_LAST_AUTH_METHOD`；后台 `/users/[userId]` 同步提供只读外部身份审计卡片。
+
+### 4.2 标准化 Webhook 事件分发与 `pnpm webhook:worker`
+
+账户全生命周期关键事件（11 类内置事件：`user.registered`、`user.created`、`user.profile_updated`、`user.disabled`、`user.enabled`、`user.password_changed`、`user.password_reset`、`user.sessions_revoked`、`user.identity_linked`、`user.identity_unlinked`、`webhook.ping`，支持 `"*"` 全量通配订阅）均以非阻断方式落盘 `webhook_deliveries` 并即时推送：
+
+- **AES-256-GCM 静态加密与一次性揭示**：创建端点或轮换密钥生成 `whsec_...` 高熵密钥，经 `WEBHOOK_ENCRYPTION_KEY`（留空则由 JWT 密钥域隔离派生）以随机 12B IV + 16B AuthTag 加密落库，仅在创建/轮换响应的一次性弹窗中展示明文，后续仅暴露前 14 位前缀。
+- **HMAC-SHA256 签名与防重放验签**：每次投递携带 `X-Webhook-Id`、`X-Webhook-Event`、`X-Webhook-Timestamp` 与 `X-Webhook-Signature: t=<unix>,v1=<hex>`；下游业务可直接引入共享 SDK 中的 `verifyWebhookSignature`（常量时间 `timingSafeEqual` + 默认 300 秒防重放时间窗）验签：
+
+```ts
+import { verifyWebhookSignature } from "@account-system/shared/webhooks";
+
+const result = verifyWebhookSignature({
+  rawBody,
+  signatureHeader: request.headers.get("x-webhook-signature") ?? "",
+  secret: process.env.ACCOUNT_WEBHOOK_SECRET!,
+});
+if (!result.valid) {
+  return new Response(result.reason, { status: 401 });
+}
 ```
 
-| 后台治理动作 | PostgreSQL 落库变更（事务内原子提交） | Redis 跨端实时联动 | 审计留痕 |
-| :--- | :--- | :--- | :--- |
-| **编辑 C 端用户资料** | 更新 `users` 基础资料字段 | 立即 `DEL {prefix}:profile:{userId}`，消除门户脏读 | 写 `admin_audit_logs` |
-| **禁用 C 端用户** | `status="disabled"`、`session_version + 1`、批量标记 `user_sessions.revoked_at` | 批量写入 `{prefix}:revoked:{jti}` + `DEL {prefix}:profile:{userId}`，用户任意活跃端下一次请求立即 `401/403` 并自动清除失效 Cookie | 双侧写入 `admin_audit_logs` 与 `security_audit_logs` |
-| **重置 C 端用户密码** | 写入新 Argon2id 哈希、`session_version + 1`、吊销全端 `user_sessions` | 批量写入 `{prefix}:revoked:{jti}` + `DEL {prefix}:profile:{userId}` | 双侧审计（严禁记录任何明文密码） |
-| **强踢用户单端/全端会话** | 标记目标 `user_sessions.revoked_at`（全端同步递增 `session_version`） | 写入 `{prefix}:revoked:{jti}`（全端同步 `DEL` 资料缓存） | 双侧审计 |
+- **纵深 SSRF 防护**：默认强制 `https://`、禁止 URL 内嵌凭据、禁止自动跟随重定向（`redirect: "error"`），通过 `dns.lookup(..., { all: true })` 阻断本机回环、RFC 1918 私网、链路本地、云厂商元数据（`169.254.169.254`）与 `::ffff:` IPv4 映射 IPv6 地址（触发返回 `400 WEBHOOK_URL_FORBIDDEN`）。仅本机调试或 E2E 验收时可设置 `WEBHOOK_ALLOW_PRIVATE_URLS="true"`（生产态预检自动输出安全告警）。
+- **指数退避重试与死信队列**：首次推送失败按 `base=5s` 指数退避 + Full Jitter 进入 `retrying`，耗尽最大重试次数转入 `dead_letter`（支持后台 `/webhooks` 投递历史面板一键「立即重投」）。常驻或定时消费重试队列：
+
+```bash
+pnpm webhook:worker              # 常驻轮询（PG 模式基于 FOR UPDATE SKIP LOCKED 120s 租约，支持多副本并行）
+pnpm webhook:worker -- --once    # 单轮扫描消费后优雅退出（适配 Kubernetes CronJob）
+```
 
 ---
 
-## 5. 多项目同机零冲突复用与二次开发扩展指南
+## 5. 云原生可观测性与 Playwright 跨端全自动 E2E 套件
 
-本底座按「**零业务绑定、一键衍生、稳定 SDK 扩展**」原则设计，下游业务项目复用时无需改动核心认证与治理代码。
+### 5.1 Kubernetes 探针与 Prometheus 指标（双端统一暴露）
 
-### 5.1 `pnpm project:init` 一键衍生零冲突配置
+| 端点 | 鉴权策略 | 职责与行为 |
+| :--- | :--- | :--- |
+| `GET /api/live` | 公开 | **K8s Liveness 探针**：零 DB/Redis 外部 I/O，恒定返回 `200 { status: "alive", app, uptimeSeconds, timestamp }`，避免下游瞬时抖动触发误重启风暴 |
+| `GET /api/ready` | 公开 | **K8s Readiness / Docker 探针**：实时并行探测 PostgreSQL 与 Redis 连通性，正常返回 `200 { status: "ready", db: "up", redis: "up", latencyMs }`，任一异常返回 `503` 摘除流量 |
+| `GET /api/health` | 公开 | 兼容保留的综合健康探针端点（与 `/api/ready` 同源探测） |
+| `GET /api/metrics` | **`Authorization: Bearer <METRICS_BEARER_TOKEN>`** | **Prometheus 指标暴露**：未配置 `METRICS_BEARER_TOKEN` 时默认返回 **`404 METRICS_DISABLED`** 杜绝公网裸奔；配置后使用 SHA-256 + `timingSafeEqual` 常量时间校验（失败返回 `401`），暴露 `http_requests_total`、`http_request_duration_seconds`（UUID/数字路径段自动归一化为 `/:id` 防高基数爆炸）、`auth_events_total`、`rate_limit_blocks_total`、`webhook_deliveries_total`、`webhook_delivery_duration_seconds` 与 Node 运行时默认指标 |
 
-通过脚手架按项目前缀一次性生成完整的隔离环境配置（自动产出 2 份独立 48 字节高熵 JWT 密钥、独立随机数据库密码、随机强初始超管密码，并自动衍生 `COMPOSE_PROJECT_NAME`、默认库名及双端语言/会话 Cookie 名）：
+### 5.2 Playwright 跨端真浏览器 E2E 验收（`pnpm test:e2e`）
+
+位于 `playwright.config.ts` 与 `e2e/`，采用真 Chromium 浏览器端到端覆盖：
+
+1. **`e2e/portal-and-probes.spec.ts`**：双端 `/api/live`、`/api/ready`、`/api/metrics`（404/401/200 鉴权与 `http_requests_total` 断言）；门户真实登录 `demo@example.com` → `/dashboard` 与 `/dashboard/security` 巡检 → 明暗主题切换与中英文切换刷新持久化（断言 0 Console / CSP / Hydration 错误）。
+2. **`e2e/admin-governance-and-webhooks.spec.ts`**：后台登录 `admin@example.com` 核验 `/overview` → 代建携带 `=SUM(1+1)` 公式载荷的临时用户 → 独立浏览器上下文在门户 `:3000` 登录 → 后台 `/users` 勾选触发**批量禁用** → 门户刷新立即跳回 `/login` 且无重定向死循环 → `/audit-logs` 实测**流式导出 CSV**（校验 `UTF-8 BOM` 与 `'=SUM(1+1)` 公式注入防线）与 **JSONL**（逐行 `JSON.parse`）→ 启动本机 `127.0.0.1:0` HTTP 接收端，在 `/webhooks` 建端点、读取一次性明文 `whsec_...`、点击「测试 Ping」并用共享 `verifyWebhookSignature` 真实验签（未开启 `WEBHOOK_ALLOW_PRIVATE_URLS=true` 时断言 SSRF `400 WEBHOOK_URL_FORBIDDEN`）→ `finally` 彻底清理临时资源，绝不触碰 `demo@example.com` 与 `admin@example.com`。
 
 ```bash
-# 预览衍生配置（--prefix="nebula" 自动衍生 COMPOSE_PROJECT_NAME=nebula、POSTGRES_DB=nebula_account、
-# NEXT_PUBLIC_LOCALE_COOKIE_NAME=nebula_locale、NEXT_PUBLIC_ADMIN_LOCALE_COOKIE_NAME=nebula_admin_locale）
+# 首次运行如本机未缓存 Chromium：
+pnpm exec playwright install chromium
+
+# 模式 1：直连本地已启动的双端服务（推荐搭配 PG 19 + Redis 7）
+E2E_SKIP_WEBSERVER=1 pnpm test:e2e
+
+# 模式 2：由 Playwright 自动拉起双端开发/构建服务执行（支持自定义端口地址）
+E2E_PORTAL_URL=http://127.0.0.1:3000 E2E_ADMIN_URL=http://127.0.0.1:3001 pnpm test:e2e
+
+# 模式 3：使用 Next.js Standalone 生产构建产物运行（与 GitHub Actions CI e2e job 一致）
+E2E_USE_STANDALONE=1 pnpm test:e2e
+```
+
+---
+
+## 6. 多项目同机零冲突复用与二次开发扩展指南
+
+### 6.1 `pnpm project:init` 一键衍生零冲突配置
+
+通过脚手架按项目前缀一次性生成完整的隔离环境配置（自动产出 2 份独立 48 字节高熵 JWT 密钥、32 字节 `WEBHOOK_ENCRYPTION_KEY`、32 字节 `METRICS_BEARER_TOKEN`、独立随机数据库密码与随机强初始超管密码，并自动衍生 `COMPOSE_PROJECT_NAME`、默认库名及双端语言/会话 Cookie 名）：
+
+```bash
+# 预览衍生配置
 pnpm project:init -- --dry-run \
   --name="星云账户" \
   --name-en="Nebula Account" \
@@ -234,197 +294,112 @@ pnpm project:init -- \
   --out=".env.nebula"
 ```
 
-- **自动冲突拦截**：若 `--cookie` 与 `--admin-cookie` 同名、`--locale-cookie` 与 `--admin-locale-cookie` 同名、或 `--portal-port === --admin-port`，脚手架直接拒绝执行。
-- **白标换牌全自动**：门户与后台的品牌名称、工作区微标、副标题与双语邮件发件人名称均由 `NEXT_PUBLIC_APP_*` / `NEXT_PUBLIC_ADMIN_*` 驱动，零源码修改。
+### 6.2 `COMPOSE_PROJECT_NAME` 同宿主机多实例并行隔离、邮箱策略与双端 SDK
 
-### 5.2 `COMPOSE_PROJECT_NAME` 同宿主机多实例并行隔离
-
-`docker-compose.yml` 已移除所有服务的硬编码 `container_name`，Docker Compose 会自动依据 `COMPOSE_PROJECT_NAME` 为每套项目生成独立的容器名、隔离网络与独立数据卷（`${COMPOSE_PROJECT_NAME}_pg_data` / `${COMPOSE_PROJECT_NAME}_redis_data`）。
-
-在同一台宿主机上并行部署两套衍生项目，仅需分别提供独立的 `.env`（不同 `COMPOSE_PROJECT_NAME`、宿主机端口 `PORTAL_PORT`/`ADMIN_PORT`/`POSTGRES_PORT`/`REDIS_PORT`、`CACHE_KEY_PREFIX` 与 Cookie 名）：
-
-```bash
-# 项目 A（例如 PORTAL_PORT=4000, ADMIN_PORT=4001, POSTGRES_PORT=5433, REDIS_PORT=6380）
-docker compose --env-file .env.project-a up -d --build
-
-# 项目 B（例如 PORTAL_PORT=5000, ADMIN_PORT=5001, POSTGRES_PORT=5434, REDIS_PORT=6381）
-docker compose --env-file .env.project-b up -d --build
-```
-
-### 5.3 邮箱注册策略（`EXTRA_ALLOWED_EMAIL_DOMAINS="*"`）与多云 SMTP（`SMTP_FROM`）
-
-- **企业/B2B 邮箱域名放行（`EXTRA_ALLOWED_EMAIL_DOMAINS`）**：
-  - 默认内置常见消费级邮箱白名单；配置逗号分隔域名（如 `EXTRA_ALLOWED_EMAIL_DOMAINS="company.com,corp.cn"`）即可追加企业域名；
-  - 面向 B2B SaaS 或内部系统，设为 `EXTRA_ALLOWED_EMAIL_DOMAINS="*"` 即可**一键放行全部合规企业/自定义邮箱域名**；
-  - 域名白名单由服务端按运行时环境变量统一裁决，单一 Docker 镜像可在不同环境直接切换配置，**无需重新构建前端镜像**。
-- **多云 SMTP 发信兼容（`SMTP_FROM`）**：
-  - `SMTP_FROM` 为可选发件邮箱地址，未配置时自动回退至 `SMTP_USER`（零破坏兼容 QQ / 163 / Gmail 等要求发件人与账号一致的服务）；
-  - 接入 **AWS SES**（`SMTP_USER` 为 IAM Access Key `AKIA...`）、**Resend**（`SMTP_USER="resend"`）或 **SendGrid**（`SMTP_USER="apikey"`）时，只需额外配置 `SMTP_FROM="noreply@your-domain.com"` 即可正常发信。
-
-### 5.4 双端稳定服务端 SDK（`apps/portal/src/server/sdk.ts` + `apps/admin/src/server/sdk.ts`）
-
-下游新增业务路由、Server Component 或 Server Action 时，统一从双端稳定 SDK 出口引入能力，屏蔽内部目录结构变更：
-
-```ts
-// 1. C 端门户业务 API / RSC（apps/portal/src/server/sdk.ts）
-import {
-  createAuthApiHandler,
-  getOptionalCurrentUser,
-  requireCurrentUser,
-  recordAuditLog,
-  parseJsonBody,
-  buildCacheKey,
-  apiSuccess,
-} from "@/server/sdk";
-
-export const POST = createAuthApiHandler(async ({ request, user }) => {
-  const body = await parseJsonBody(request, myOrderSchema);
-  await recordAuditLog({ userId: user.id, eventType: "profile_updated", status: "success", ... });
-  return apiSuccess({ orderId: "..." });
-});
-```
-
-```ts
-// 2. 管理后台业务 API / RSC（apps/admin/src/server/sdk.ts）
-import {
-  createAdminAuthApiHandler,
-  getOptionalCurrentAdmin,
-  requireCurrentAdmin,
-  recordAdminAuditLog,
-  parseJsonBody,
-  parseQueryParams,
-  parseUuidPathParam,
-  apiSuccess,
-} from "@/server/sdk";
-
-export const POST = createAdminAuthApiHandler(
-  async ({ request, admin, ip, userAgent }) => {
-    const body = await parseJsonBody(request, refundSchema);
-    await recordAdminAuditLog({
-      adminId: admin.id,
-      action: "order_refunded",
-      targetType: "order",
-      targetId: body.orderId,
-      status: "success",
-      ipAddress: ip,
-      userAgent,
-      detail: `Order ${body.orderId} refunded`,
-    });
-    return apiSuccess({ refunded: true });
-  },
-  { allowedRoles: ["super_admin", "admin"] }
-);
-```
-
-- **自动路由守护**：`apps/admin/src/middleware.ts` 采用反向排除模式（仅公开 `/login` 及静态资源），下游在 `apps/admin/src/app/(console)/` 下新增的任意业务管理页面（如 `/orders`、`/tenants`）均自动受 Edge JWT 守卫保护，无需修改中间件配置。
-- **跨端共享底座**：底层基础设施（数据库、缓存、JWT、统一错误边界与瑞士极简基础 UI 组件）可直接按子路径从 `@account-system/shared/*` 引入。
-
-### 5.5 声明式控制台导航注册表（`apps/admin/src/lib/config/navigation.ts`）
-
-管理后台的侧边栏菜单与顶部面包屑由单一声明式注册表 `apps/admin/src/lib/config/navigation.ts`（`ADMIN_NAV_GROUPS` 与 `resolveAdminBreadcrumbs`）共同驱动。下游新增业务模块时，仅需在该文件中追加一条导航项（可声明 `href`、多语标签键 `labelKey`、图标 `icon`、可选权限键 `permission?: AdminPermission`——基于 `@account-system/shared/validations` 的 `CORE_ADMIN_PERMISSIONS` 驱动角色可见性过滤，以及动态子路由面包屑 `children`），`AdminSidebar` 与 `AdminTopbar` 面包屑将自动同步生效，无需散落修改布局组件。
-
-### 5.6 可扩展自定义业务审计动作与目标类型
-
-`recordAdminAuditLog` 与后台审计日志查询接口（`GET /api/admin/admin-logs`）不再将 `action` 与 `targetType` 锁死在内置枚举中：
-
-- 保留内置 `ADMIN_AUDIT_ACTIONS` / `ADMIN_AUDIT_TARGET_TYPES` 常量提供 TypeScript 智能补全与内置中英文词典翻译；
-- 同时原生放行任意符合 `/^[a-z0-9_.:-]{1,64}$/` 规范的自定义业务标识字符串（例如 `action: "order_refunded"`、`targetType: "order"` 或 `action: "tenant.plan.upgraded"`），支持零改表、零改核心校验地纳入统一后台合规审计流与筛选检索。
+- **多实例并行隔离**：为每套衍生项目提供独立 `.env`（不同 `COMPOSE_PROJECT_NAME`、`PORTAL_PORT`/`ADMIN_PORT`/`POSTGRES_PORT`/`REDIS_PORT`、`CACHE_KEY_PREFIX` 与 Cookie 名），即可通过 `docker compose --env-file .env.project-a up -d --build` 同机无冲突并行部署。
+- **邮箱注册策略与多云 SMTP**：服务端通过 `EXTRA_ALLOWED_EMAIL_DOMAINS="company.com,corp.cn"` 扩展企业域名或设为 `"*"` 一键放行全部合规企业域名（运行时生效，无需重打镜像）；`SMTP_FROM` 兼容 AWS SES / Resend / SendGrid（留空回退 `SMTP_USER`）。
+- **双端稳定服务端 SDK**：下游业务路由统一从 `apps/portal/src/server/sdk.ts` 与 `apps/admin/src/server/sdk.ts` 引入认证边界、审计日志、缓存键与 v3 新增导出的 `dispatchAccountEvent`、`verifyWebhookSignature`、`encodeKeysetCursor`、`decodeKeysetCursor`、`createBatchedExportStream`、`escapeCsvCell`、`recordAuthEventMetric`。
+- **声明式导航与自定义审计扩展**：通过 `apps/admin/src/lib/config/navigation.ts` 追加带 `permission?: AdminPermission` 的菜单与面包屑；`recordAdminAuditLog` 原生放行符合 `/^[a-z0-9_.:-]{1,64}$/` 的自定义业务 `action`/`targetType`。
 
 ---
 
-## 6. API 契约总览
+## 7. API 契约总览
 
-统一响应契约：成功 `{ "ok": true, "data": { ... } }`；失败 `{ "ok": false, "error": { "code", "message", "fieldErrors"? } }`；全链路附加 `X-Request-Id` 与 `Cache-Control: no-store`。
+统一响应契约：成功 `{ "ok": true, "data": { ... } }`；失败 `{ "ok": false, "error": { "code", "message", "fieldErrors"? } }`；全链路附加 `X-Request-Id` 与 `Cache-Control: no-store`（流式导出端点返回二进制文件流与 `Content-Disposition: attachment`）。
 
-### 6.1 配套管理后台 API（共 22 个路由 / 25 个操作端点，OpenAPI 3.1 契约见 [`apps/admin/docs/openapi-admin.json`](./apps/admin/docs/openapi-admin.json)）
+### 7.1 配套管理后台 API（共 35 个路由 / 40 个操作端点，OpenAPI 3.1 契约见 [`apps/admin/docs/openapi-admin.json`](./apps/admin/docs/openapi-admin.json)）
 
-| 分组 | 方法与路径 | 最低角色 | 功能说明 |
+| 分组 | 方法与路径 | 最低角色 / 权限 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| **健康探针** | `GET /api/health` | 公开 | 容器探针，返回 DB/Redis 状态与延迟 ms（异常 `503`） |
-| **后台认证** | `POST /api/admin/auth/login` | 公开 | 管理员登录（防爆破限流 + Dummy Hash 防枚举 + 写会话与审计） |
-| | `POST /api/admin/auth/logout` | 可选 | 吊销当前后台会话 JTI 黑名单并清除 `admin_session` Cookie |
-| **个人与会话** | `GET /api/admin/me` | 已登录 | 获取当前管理员身份信息与角色 |
-| | `POST /api/admin/me/change-password` | 已登录 | 修改自身密码，重签当前端 Cookie 并强制下线其他后台设备 |
-| | `GET /api/admin/me/sessions` | 已登录 | 列出当前管理员全部有效活跃后台会话并标记 `isCurrent` |
-| | `DELETE /api/admin/me/sessions/[sessionId]` | 已登录 | 远程踢出自身指定非当前后台会话 |
-| **运营概览** | `GET /api/admin/overview` | `auditor` | 全站 KPI 指标、近 14 日注册趋势、近期安全告警与后台操作速览 |
-| **用户管理** | `GET /api/admin/users` | `auditor` | 分页检索用户（支持邮箱/显示名模糊匹配与 UUID 精确匹配、状态与排序） |
-| | `POST /api/admin/users` | `admin` | 后台代建 C 端用户（支持企业/自定义邮箱，冲突返回 `409`） |
-| | `GET /api/admin/users/[userId]` | `auditor` | 获取用户完整资料、资料完整度、活跃会话列表与近期安全审计日志 |
-| | `PATCH /api/admin/users/[userId]` | `admin` | 编辑用户基本资料并实时 `DEL` 门户资料缓存 |
-| | `PATCH /api/admin/users/[userId]/status` | `admin` | 启用/禁用用户；禁用时立即踢出全端并联动失效门户缓存与黑名单 |
-| | `POST /api/admin/users/[userId]/reset-password` | `admin` | 强制重置用户密码、递增版本号并全端踢下线（双侧审计脱敏） |
-| | `DELETE /api/admin/users/[userId]/sessions/[sessionId]` | `admin` | 强踢指定用户的单条活跃会话并写入门户黑名单 |
-| | `POST /api/admin/users/[userId]/sessions/revoke-all` | `admin` | 一键强踢指定用户的全部活跃会话、递增版本号并清缓存 |
-| **用户审计** | `GET /api/admin/audit-logs` | `auditor` | 全站 C 端安全审计日志检索（联查用户邮箱/姓名，支持分类/结果/关键词） |
-| **管理员 RBAC** | `GET /api/admin/admins` | `auditor` | 分页查看全部管理员账号列表、角色与活跃会话数 |
-| | `POST /api/admin/admins` | `super_admin` | 创建新管理员账号（指定角色 `super_admin` / `admin` / `auditor`） |
-| | `PATCH /api/admin/admins/[adminId]` | `super_admin` | 调整管理员资料、角色或启停状态（内置防自我降权与最后超管保护） |
-| | `POST /api/admin/admins/[adminId]/reset-password` | `super_admin` | 重置其他管理员密码并吊销其全部后台会话 |
-| | `POST /api/admin/admins/[adminId]/revoke-sessions` | `super_admin` | 强制下线指定管理员的全部活跃后台会话 |
-| **后台审计** | `GET /api/admin/admin-logs` | `auditor` | 后台管理操作审计日志检索（支持内置及自定义业务 `action`/`targetType`、结果与关键词筛选） |
-| **系统监控** | `GET /api/admin/system` | `auditor` | 实时 DB/Redis 探针、全 6 张核心表行数统计、脱敏运行参数与安全预检清单 |
-| | `POST /api/admin/system/cleanup` | `super_admin` | 手动触发全 4 张会话与审计表的无锁分批历史数据清理（带单次批次上限与防重入锁） |
+| **云原生探针与指标** | `GET /api/live` / `GET /api/ready` / `GET /api/health` | 公开 | K8s 存活/就绪探针与综合健康检查（就绪异常 `503`） |
+| | `GET /api/metrics` | Bearer Token | 受 `METRICS_BEARER_TOKEN` 保护的 Prometheus 指标（未配返回 `404`） |
+| **后台认证与个人** | `POST /api/admin/auth/login` / `POST /api/admin/auth/logout` | 公开 / 可选 | 管理员独立登录（防爆破限流 + Dummy Hash）与登出吊销 |
+| | `GET /api/admin/me` / `POST /api/admin/me/change-password` | 已登录 | 当前管理员信息、本人改密（重签当前端并踢其余设备） |
+| | `GET /api/admin/me/sessions` / `DELETE /api/admin/me/sessions/[sessionId]` | 已登录 | 查看与远程踢出本人非当前后台会话 |
+| **运营概览** | `GET /api/admin/overview` | `overview:read` | 全站 KPI 指标、近 14 日注册趋势、安全告警与后台操作速览 |
+| **用户管理与批量治理** | `GET /api/admin/users` / `POST /api/admin/users` | `users:read` / `users:write` | Keyset 游标分页（`pg_trgm` GIN 模糊检索 + 兼容 `offset`）与代建用户 |
+| | `POST /api/admin/users/batch-status` | `users:write` | 单事务批量启用/禁用（1～100 人），联动清门户缓存/写黑名单/发 Webhook |
+| | `POST /api/admin/users/batch-revoke-sessions` | `users:write` | 单事务批量升版并强制下线多用户全端会话 |
+| | `GET/PATCH /api/admin/users/[userId]` | `users:read` / `users:write` | 用户完整资料、活跃会话、近期审计、**已关联外部身份（`linkedIdentities`）**与编辑 |
+| | `PATCH /api/admin/users/[userId]/status` / `POST .../reset-password` | `users:write` | 单用户启停与管理员重置密码（全端踢下线 + 派发 Webhook） |
+| | `DELETE /api/admin/users/[userId]/sessions/[sessionId]` / `POST .../sessions/revoke-all` | `users:write` | 强踢单条或全部门户活跃会话 |
+| **用户安全审计** | `GET /api/admin/audit-logs` | `audit:read` | 全站 C 端安全审计日志（Keyset 游标分页 + `pg_trgm` IP 加速） |
+| | `GET /api/admin/audit-logs/export?format=csv\|jsonl` | `audit:read` | 流式导出全站安全审计（防 CSV 公式注入 + UTF-8 BOM + 独立限流 + 留痕） |
+| **Webhook 事件集成** | `GET /api/admin/webhooks` / `POST /api/admin/webhooks` | `webhooks:read` / `webhooks:write` | 列出端点与创建端点（SSRF 校验 + AES-256-GCM 加密 + 一次性返回明文密钥） |
+| | `PATCH /api/admin/webhooks/[webhookId]` / `DELETE ...` | `webhooks:write` | 编辑端点（改 URL 复检 SSRF）与级联删除端点 |
+| | `POST /api/admin/webhooks/[webhookId]/rotate-secret` | `webhooks:write` | 轮换签名密钥并一次性返回新明文 `whsec_...` |
+| | `POST /api/admin/webhooks/[webhookId]/test` | `webhooks:write` | 同步发送 `webhook.ping` 连通性探测并返回状态码与耗时 |
+| | `GET /api/admin/webhooks/[webhookId]/deliveries` | `webhooks:read` | 按状态筛选与 Keyset 游标分页查看投递历史与失败摘要 |
+| | `POST /api/admin/webhooks/deliveries/[deliveryId]/retry` | `webhooks:write` | 手动立即重投失败或死信 Webhook 记录 |
+| **管理员 RBAC 与日志** | `GET /api/admin/admins` / `POST /api/admin/admins` / `PATCH /api/admin/admins/[adminId]` | `admins:read` / `admins:write` | 管理员游标分页列表、创建与角色/状态调整（防自锁 + 最后超管保护） |
+| | `POST /api/admin/admins/[adminId]/reset-password` / `POST .../revoke-sessions` | `admins:write` | 重置其他管理员密码与强制下线 |
+| | `GET /api/admin/admin-logs` / `GET /api/admin/admin-logs/export?format=csv\|jsonl` | `audit:read` | 后台操作审计（Keyset 游标分页 + 自定义业务动作 + CSV/JSONL 流式导出） |
+| **系统监控与清理** | `GET /api/admin/system` / `POST /api/admin/system/cleanup` | `system:read` / `system:write` | 实时探针、全 9 表行数（含死信数）、安全预检与 5 表无锁分批清理 |
 
-### 6.2 用户账户门户 API（共 13 个路由 / 14 个操作端点，OpenAPI 3.1 契约见 [`apps/portal/docs/openapi.json`](./apps/portal/docs/openapi.json)）
+### 7.2 用户账户门户 API（共 21 个路由 / 22 个操作端点，OpenAPI 3.1 契约见 [`apps/portal/docs/openapi.json`](./apps/portal/docs/openapi.json)）
 
-- **探针与公开认证**：`GET /api/health`、`POST /api/auth/send-code`、`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/auth/reset-password`
-- **个人资料与安全中心（需登录）**：`GET /api/account`、`PATCH /api/account`、`POST /api/account/send-password-code`、`POST /api/account/change-password`、`GET /api/account/sessions`、`DELETE /api/account/sessions/[sessionId]`、`POST /api/account/sessions/revoke-others`、`GET /api/account/audit-logs`
+- **云原生探针与指标**：`GET /api/health`、`GET /api/live`、`GET /api/ready`、`GET /api/metrics`
+- **公开认证与 OAuth 2.0 / OIDC**：`POST /api/auth/send-code`、`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/auth/reset-password`、`GET /api/auth/oauth/providers`、`GET /api/auth/oauth/[provider]`、`GET /api/auth/oauth/[provider]/callback`
+- **个人资料、外部身份与安全中心（需登录）**：`GET /api/account`、`PATCH /api/account`、`POST /api/account/send-password-code`、`POST /api/account/change-password`、`GET /api/account/sessions`、`DELETE /api/account/sessions/[sessionId]`、`POST /api/account/sessions/revoke-others`、`GET /api/account/audit-logs`（支持 `cursor`/`nextCursor`）、`GET /api/account/identities`、`DELETE /api/account/identities/[identityId]`
 
-### 6.3 核心错误码一览
+### 7.3 核心错误码一览
 
 | HTTP 状态 | `error.code` | 说明 |
 | :--- | :--- | :--- |
-| `400` | `VALIDATION_ERROR` / `INVALID_JSON` / `INVALID_ID` / `INVALID_SESSION_ID` / `EMAIL_DOMAIN_NOT_ALLOWED` / `OTP_INVALID` / `OTP_EXPIRED` / `OTP_MAX_ATTEMPTS` / `INVALID_CURRENT_PASSWORD` / `CANNOT_REVOKE_CURRENT_SESSION` / `CANNOT_MODIFY_SELF_PRIVILEGE` / `LAST_SUPER_ADMIN_PROTECTED` | 请求参数/UUID/邮箱域名校验失败、验证码无效或过期或超错、原密码错误、试图踢出当前会话、或触发管理员防自锁保护规则 |
-| `401` | `UNAUTHORIZED` / `INVALID_CREDENTIALS` | 未登录、Token 过期/已吊销/版本号不匹配/受众不匹配（自动清除失效 Cookie），或登录凭据错误 |
-| `403` | `FORBIDDEN` / `CSRF_FORBIDDEN` / `ACCOUNT_DISABLED` / `ADMIN_DISABLED` | 管理员 RBAC 角色权限不足、跨站写请求 `Origin`/`Sec-Fetch-Site` 校验失败，或门户/管理员账号已禁用 |
-| `404` | `ACCOUNT_NOT_FOUND` / `USER_NOT_FOUND` / `ADMIN_NOT_FOUND` / `SESSION_NOT_FOUND` | 目标账户、门户用户、管理员或活跃会话不存在 |
-| `409` | `EMAIL_ALREADY_EXISTS` / `CLEANUP_IN_PROGRESS` | 邮箱已被其他用户或管理员占用，或后台数据清理任务正在执行中（分布式/进程互斥锁防重入） |
-| `413` | `PAYLOAD_TOO_LARGE` | 单次 JSON 请求体超过 16KB 大小上限（流式提前中止防内存 DoS） |
-| `429` | `RATE_LIMITED` / `OTP_COOLDOWN` / `OTP_IP_RATE_LIMITED` / `OTP_EMAIL_RATE_LIMITED` | 触发登录/注册/改密滑动窗口限流、发码 60s 冷却或 IP/邮箱双维度限流（附 `Retry-After`） |
-| `500` / `502` / `503` | `INTERNAL_ERROR`（`500`）/ `MAIL_DELIVERY_FAILED`（`502`）/ 健康探针降级（`503`） | 服务端内部异常、上游 SMTP 验证码投递失败，或 `/api/health` 依赖探针不可用 |
+| `400` | `VALIDATION_ERROR` / `INVALID_JSON` / `INVALID_ID` / `INVALID_SESSION_ID` / `INVALID_CURSOR` / `EMAIL_DOMAIN_NOT_ALLOWED` / `OTP_*` / `INVALID_CURRENT_PASSWORD` / `CANNOT_REVOKE_CURRENT_SESSION` / `CANNOT_MODIFY_SELF_PRIVILEGE` / `LAST_SUPER_ADMIN_PROTECTED` / `CANNOT_UNLINK_LAST_AUTH_METHOD` / `WEBHOOK_URL_FORBIDDEN` | 参数/游标/邮箱校验失败、OTP 校验异常、防自锁保护触发、试图解绑唯一登录方式，或 Webhook URL 命中 SSRF 防护拦截 |
+| `401` | `UNAUTHORIZED` / `INVALID_CREDENTIALS` | 未登录、Token 过期/吊销/版本号或受众不匹配（自动清 Cookie）、`/api/metrics` 令牌错误，或登录凭据错误 |
+| `403` | `FORBIDDEN` / `CSRF_FORBIDDEN` / `ACCOUNT_DISABLED` / `ADMIN_DISABLED` | RBAC 角色权限不足、跨站写请求 `Origin`/`Sec-Fetch-Site` 校验失败，或门户/管理员账号已禁用 |
+| `404` | `ACCOUNT_NOT_FOUND` / `USER_NOT_FOUND` / `ADMIN_NOT_FOUND` / `SESSION_NOT_FOUND` / `WEBHOOK_NOT_FOUND` / `WEBHOOK_DELIVERY_NOT_FOUND` / `METRICS_DISABLED` | 目标账户、会话、Webhook 端点/投递记录不存在，或未配置 `METRICS_BEARER_TOKEN` 时指标端点默认关闭 |
+| `409` | `EMAIL_ALREADY_EXISTS` / `IDENTITY_ALREADY_LINKED` / `CLEANUP_IN_PROGRESS` | 邮箱已存在、第三方外部身份已绑定至其他账户，或数据清理互斥锁占用 |
+| `413` | `PAYLOAD_TOO_LARGE` | 单次 JSON 请求体超过 16KB 大小上限（流式早停防内存 DoS） |
+| `429` | `RATE_LIMITED` / `OTP_COOLDOWN` / `OTP_IP_RATE_LIMITED` / `OTP_EMAIL_RATE_LIMITED` | 触发认证、发码或日志流式导出滑动窗口限流（附 `Retry-After`） |
+| `500` / `502` / `503` | `INTERNAL_ERROR` / `MAIL_DELIVERY_FAILED` / `503 not_ready` | 服务端内部异常、上游 SMTP 投递失败，或 `/api/ready` / `/api/health` 依赖不可用 |
 
 ---
 
-## 7. 安全基线、常用开发与生产运维命令
+## 8. 安全基线、常用开发与生产运维命令
 
 ### 安全与韧性基线
 
-- **共享 HTTP 安全头配置工厂与 CSP**：双端 `next.config.ts` 统一通过 `@account-system/shared/next-config`（`createAppNextConfig`）下发 `Content-Security-Policy`（生产禁 `unsafe-eval`、`frame-ancestors 'none'`、`object-src 'none'`）、`Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Resource-Policy: same-origin`、`X-DNS-Prefetch-Control: off`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`Permissions-Policy` 以及生产可选 HSTS。
-- **CSRF、滑动窗口限流与双桶有界内存缓存**：全量写接口执行完整 `scheme+host+port` `Origin` 校验与无 `Origin` 时 `Sec-Fetch-Site: cross-site` 拦截，`TRUST_PROXY="true"` 严格门控代理头并校验 IP 格式；登录、发码、注册与改密统一采用 Redis Lua 双窗口加权滑动窗口限流；内存降级模式使用双桶 `lru-cache`（安全关键键 Tier 1 上限 `50,000` 与普通缓存 Tier 2 上限 `20,000` 物理隔离）防 OOM 与安全键被驱逐；OTP 采用原子校验消费防并发重放；JSON 请求体严格 UTF-8 流式校验 `<= 16KB`。
-- **水合安全、跨标签页登出同步与优雅停机**：双端统一采用 `useClientTimeZone()` / `<LocalizedDateTime />` 消除 SSR 时区水合失配；通过共享 `createAuthSyncChannel` 隔离 `BroadcastChannel` 同步登出；通过 `instrumentation.ts` 监听 `SIGTERM`/`SIGINT` 优雅排空 PostgreSQL 连接池与 Redis 客户端。
+- **共享 HTTP 安全头配置工厂与 CSP**：双端 `next.config.ts` 统一通过 `@account-system/shared/next-config` 下发严格 CSP、`COOP`、`CORP`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`Permissions-Policy` 及生产条件 HSTS（默认将 `prom-client` 纳入 `serverExternalPackages`）。
+- **纵深防线**：完整 `scheme+host+port` `Origin` + `Sec-Fetch-Site` CSRF 守卫；Redis Lua 双窗口加权滑动窗口限流；内存降级模式双桶 `lru-cache` 安全隔离；OTP 原子防重放消费；16KB UTF-8 流式载荷上限；OAuth PKCE S256 + 防篡改 State + 邮箱验证合并防劫持；Webhook AES-256-GCM + HMAC-SHA256 + DNS 全解析 SSRF 阻断；OWASP CSV 公式注入中和。
+- **水合安全与优雅停机**：`useClientTimeZone()` / `<LocalizedDateTime />` 消除 SSR 时区水合失配；`BroadcastChannel` 跨标签页同步登出；`instrumentation.ts` 监听 `SIGTERM`/`SIGINT` 优雅排空连接池。
 
 ### 常用命令清单
 
 ```bash
 # 1. 开发启动与独立构建
-pnpm dev                             # 并行启动门户 (:3000) 与管理后台 (:3001)（推荐 PG 19）
+pnpm dev                             # 并行启动门户 (:3000) 与管理后台 (:3001)（需 PG 19 + Redis 7）
 pnpm dev:portal                      # 仅启动用户账户门户 (:3000)
 pnpm dev:admin                       # 仅启动配套管理后台 (:3001)
 pnpm build                           # 构建双端 Next.js Standalone 生产产物
 pnpm build:portal                    # 仅构建门户产物
 pnpm build:admin                     # 仅构建管理后台产物
 
-# 2. 全工作区质量门禁（与 GitHub Actions CI 对齐）
-pnpm lint                            # 全工作区 ESLint 检查（覆盖 shared + portal + admin）
+# 2. 全工作区质量门禁与真浏览器 E2E 验收（与 GitHub Actions CI 对齐）
+pnpm lint                            # 全工作区 ESLint 检查（shared + portal + admin）
 pnpm typecheck                       # 全工作区 TypeScript 严格类型检查（shared + portal + admin）
-pnpm test                            # 三包全量联动 Vitest 自动化测试（packages/shared/tests + apps/portal/tests + apps/admin/tests）
+pnpm test                            # 三包全量 Vitest 自动化单元测试
+pnpm test:e2e                        # Playwright 跨端真浏览器 E2E 全自动套件
 
-# 3. 生产发布预检与多项目初始化
-pnpm env:check                       # 校验双端密钥强度、Cookie 隔离、禁止 JWT_SECRET === ADMIN_JWT_SECRET 与生产库合规性
-pnpm project:init -- --help          # 一键生成双端同机零冲突隔离配置与高熵随机密钥
+# 3. 生产发布预检、多项目脚手架与 Webhook Worker
+pnpm env:check                       # 生产预检（含双端密钥隔离、WEBHOOK_ENCRYPTION_KEY 强度与 SSRF 告警）
+pnpm project:init -- --help          # 一键生成多项目零冲突隔离配置与全套高熵随机密钥
+pnpm webhook:worker                  # 启动 Webhook 指数退避重试队列常驻消费 Worker（支持 -- --once）
 
 # 4. 数据库版本化迁移、种子初始化与运维治理
-pnpm db:generate                     # 根据 packages/shared/src/db/schema.ts 生成新迁移 SQL 至 drizzle/
-pnpm db:migrate                      # 幂等且单迁移事务化执行版本化 SQL 迁移（生产发布推荐）
+pnpm db:generate                     # 根据 packages/shared/src/db/schema.ts 生成迁移 SQL 至 drizzle/
+pnpm db:migrate                      # 多副本 advisory-lock 事务化迁移（含 pg_trgm GIN 索引）
 pnpm db:push                         # 开发环境快速同步 Schema
 pnpm db:seed                         # 幂等初始化演示用户（DEMO_USER_*）与初始超级管理员（ADMIN_INIT_*）
-pnpm db:seed:admin                   # 仅幂等初始化/重置超级管理员（读取 ADMIN_INIT_EMAIL/PASSWORD/NAME）
-pnpm db:cleanup                      # 无锁分批清理 4 张表（用户/管理员过期会话 + 超期安全/后台审计日志）
-pnpm db:bench -- --rows=10000        # PostgreSQL 19 全量业务/运营/清理索引与耗时基准压测（最高支持 --rows=500000）
+pnpm db:seed:admin                   # 仅幂等初始化/重置超级管理员
+pnpm db:cleanup                      # 无锁分批清理 5 张表（双端过期会话 + 双侧超期审计 + 超期 Webhook 投递）
+pnpm db:bench -- --rows=10000        # PG 19 全量 B-Tree + pg_trgm GIN 索引与耗时基准压测（最高 500000 行）
 ```
 
 ### CI 流水线与 PgBouncer 接入
 
-- **GitHub Actions CI**（`.github/workflows/ci.yml`）：在 `push` 与 `pull_request` 上使用 Node 22 + 根 `package.json` 声明的 `packageManager`（`pnpm@11.3.0`）执行全工作区 `pnpm install --frozen-lockfile` -> `pnpm lint`（含 `packages/shared`）-> `pnpm typecheck` -> `pnpm test` -> `pnpm build`。
-- **PgBouncer 事务级连接池**：百万级并发接入 PgBouncer（`pool_mode = transaction`）时，仅需在环境变量设置 `DB_PREPARE="false"` 并指向 PgBouncer 地址，无需改动任何业务代码。
+- **GitHub Actions 双段 CI**（`.github/workflows/ci.yml`）：
+  1. `verify` job：Node 22 + `pnpm@11.3.0` 执行全工作区 `pnpm install --frozen-lockfile` → `pnpm lint` → `pnpm typecheck` → `pnpm test` → `pnpm build`；
+  2. `e2e` job（依赖 `verify`）：拉起 `postgres:19-alpine` 与 `redis:7-alpine` 服务容器，安装 Playwright Chromium，执行 `pnpm db:migrate` + `pnpm db:seed`、打包双端 Standalone 产物并实跑全量 `pnpm test:e2e`，失败自动上传 `playwright-report/` 与 `test-results/` 排错轨迹。
+- **PgBouncer 事务级连接池**：接入 PgBouncer（`pool_mode = transaction`）时，仅需设置 `DB_PREPARE="false"` 并指向 PgBouncer 地址，零代码改动。

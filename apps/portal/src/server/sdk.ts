@@ -16,6 +16,15 @@ import {
   parseUuidPathParam,
 } from "@/server/http/api-handler";
 import { logger, readCookieFromRequest } from "@account-system/shared/http";
+import { recordAuthEventMetric } from "@account-system/shared/observability";
+import {
+  decodeKeysetCursor,
+  encodeKeysetCursor,
+} from "@account-system/shared/pagination";
+import {
+  dispatchAccountEvent,
+  verifyWebhookSignature,
+} from "@account-system/shared/webhooks";
 import {
   auditLogRepository,
   type RecordAuditLogInput,
@@ -77,12 +86,17 @@ export {
   buildCacheKey,
   createAuthApiHandler,
   createPublicApiHandler,
+  decodeKeysetCursor,
+  dispatchAccountEvent,
+  encodeKeysetCursor,
   getAuthCookieName,
   logger,
   parseJsonBody,
   parseQueryParams,
   parseUuidPathParam,
+  recordAuthEventMetric,
   verifySessionToken,
+  verifyWebhookSignature,
   type AuthenticatedUser,
   type RecordAuditLogInput,
 };

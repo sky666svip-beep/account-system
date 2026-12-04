@@ -261,7 +261,7 @@ export default function SystemPage() {
             </CardContent>
           </Card>
 
-          {/* 2. 6 张核心表与活跃会话统计网格 */}
+          {/* 2. 9 张核心表体量与活跃/死信状态统计网格 */}
           <Card>
             <CardHeader>
               <CardTitle>{t.system.tablesTitle}</CardTitle>
@@ -282,10 +282,32 @@ export default function SystemPage() {
                         numberLocale
                       ),
                   }),
+                  subVariant: "emerald" as const,
                 },
                 {
                   label: t.system.tableSecurityAuditLogs,
                   count: status.tables.securityAuditLogs,
+                },
+                {
+                  label: t.system.tableUserIdentities,
+                  count: status.tables.userIdentities ?? 0,
+                },
+                {
+                  label: t.system.tableWebhookEndpoints,
+                  count: status.tables.webhookEndpoints ?? 0,
+                },
+                {
+                  label: t.system.tableWebhookDeliveries,
+                  count: status.tables.webhookDeliveries ?? 0,
+                  sub: formatMessage(t.system.deadLetterTag, {
+                    count: (
+                      status.tables.deadLetterWebhookDeliveries ?? 0
+                    ).toLocaleString(numberLocale),
+                  }),
+                  subVariant:
+                    (status.tables.deadLetterWebhookDeliveries ?? 0) > 0
+                      ? ("danger" as const)
+                      : ("neutral" as const),
                 },
                 {
                   label: t.system.tableAdminUsers,
@@ -300,6 +322,7 @@ export default function SystemPage() {
                         numberLocale
                       ),
                   }),
+                  subVariant: "emerald" as const,
                 },
                 {
                   label: t.system.tableAdminAuditLogs,
@@ -318,7 +341,10 @@ export default function SystemPage() {
                       {item.count.toLocaleString(numberLocale)}
                     </span>
                     {item.sub ? (
-                      <Badge variant="emerald" className="tabular-mono">
+                      <Badge
+                        variant={item.subVariant ?? "emerald"}
+                        className="tabular-mono"
+                      >
                         {item.sub}
                       </Badge>
                     ) : null}
@@ -330,7 +356,7 @@ export default function SystemPage() {
 
           {/* 3. 脱敏运行时参数 + 安全基线预检清单 */}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-            {/* 脱敏运行时参数 */}
+            {/* 脱敏运行时参数与云原生端点状态 */}
             <Card>
               <CardHeader>
                 <CardTitle>{t.system.runtimeTitle}</CardTitle>
@@ -363,6 +389,13 @@ export default function SystemPage() {
                       k: t.system.adminAuditLogRetention,
                       v: `${status.runtime.adminAuditLogRetentionDays.toLocaleString(numberLocale)} ${t.common.daysUnit}`,
                     },
+                    {
+                      k: t.system.webhookDeliveryRetention,
+                      v:
+                        status.runtime.webhookDeliveryRetentionDays !== undefined
+                          ? `${status.runtime.webhookDeliveryRetentionDays.toLocaleString(numberLocale)} ${t.common.daysUnit}`
+                          : "--",
+                    },
                   ].map((row) => (
                     <div
                       key={row.k}
@@ -375,6 +408,56 @@ export default function SystemPage() {
                     </div>
                   ))}
                 </dl>
+
+                {/* 云原生探针与指标端点状态摘要（零密钥泄露） */}
+                <div className="border-t border-hairline px-5 py-4">
+                  <p className="text-xs font-semibold text-ink">
+                    {t.system.cloudEndpointsTitle}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-ink-secondary">
+                    {t.system.cloudEndpointsSubtitle}
+                  </p>
+                  <div className="mt-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-3 rounded-md border border-hairline bg-canvas px-3 py-2">
+                      <span className="font-medium text-ink tabular-mono">
+                        {t.system.probeLiveLabel}
+                      </span>
+                      <Badge variant="emerald" dot>
+                        {t.system.probeAlwaysOn}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 rounded-md border border-hairline bg-canvas px-3 py-2">
+                      <span className="font-medium text-ink tabular-mono">
+                        {t.system.probeReadyLabel}
+                      </span>
+                      <Badge
+                        variant={
+                          status.health.status === "ok" ? "emerald" : "warning"
+                        }
+                        dot
+                      >
+                        {status.health.status === "ok"
+                          ? t.common.statusOnline
+                          : t.common.statusDegraded}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 rounded-md border border-hairline bg-canvas px-3 py-2">
+                      <span className="font-medium text-ink tabular-mono">
+                        {t.system.probeMetricsLabel}
+                      </span>
+                      <Badge
+                        variant={
+                          status.runtime.metricsEnabled ? "emerald" : "neutral"
+                        }
+                        dot
+                      >
+                        {status.runtime.metricsEnabled
+                          ? t.system.probeMetricsEnabled
+                          : t.system.probeMetricsDisabled}
+                      </Badge>
+                    </div>
+                  </div>
+                </div>
               </CardContent>
             </Card>
 
@@ -534,7 +617,7 @@ export default function SystemPage() {
                   <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                   <span>{t.system.cleanupLastResultTitle}</span>
                 </div>
-                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
                   <div className="rounded-md border border-hairline bg-canvas px-3 py-2.5">
                     <p className="text-[11px] text-ink-secondary">
                       {t.system.cleanupDeletedUserSessions}
@@ -569,6 +652,16 @@ export default function SystemPage() {
                       {lastCleanup.deletedAdminAuditLogs.toLocaleString(
                         numberLocale
                       )}
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-hairline bg-canvas px-3 py-2.5">
+                    <p className="text-[11px] text-ink-secondary">
+                      {t.system.cleanupDeletedWebhookDeliveries}
+                    </p>
+                    <p className="mt-1 text-lg font-semibold text-ink tabular-mono">
+                      {(
+                        lastCleanup.deletedWebhookDeliveries ?? 0
+                      ).toLocaleString(numberLocale)}
                     </p>
                   </div>
                 </div>

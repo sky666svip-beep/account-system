@@ -6,6 +6,12 @@ import {
   AUDIT_EVENT_TYPES,
   MAX_QUERY_OFFSET,
 } from "./security";
+import {
+  WEBHOOK_DELIVERY_STATUSES,
+  WEBHOOK_ENDPOINT_STATUSES,
+  WEBHOOK_EVENT_TYPES,
+  WEBHOOK_SUBSCRIBABLE_EVENTS,
+} from "./webhook";
 
 /** 管理员角色枚举（严格三级权限隔离） */
 export const ADMIN_ROLES = ["super_admin", "admin", "auditor"] as const;
@@ -28,6 +34,8 @@ export const CORE_ADMIN_PERMISSIONS = {
   "admins:write": ["super_admin"],
   "system:read": ["super_admin", "admin", "auditor"],
   "system:write": ["super_admin"],
+  "webhooks:read": ["super_admin", "admin", "auditor"],
+  "webhooks:write": ["super_admin", "admin"],
 } as const satisfies Record<string, readonly AdminRole[]>;
 
 /** 后台核心权限能力标识 */
@@ -62,8 +70,8 @@ export function getRolePermissions(
 /** 合规自定义审计动作与目标实体标识正则（支持下游业务模块无侵入扩展） */
 export const ADMIN_AUDIT_IDENTIFIER_PATTERN = /^[a-z0-9_.:-]{1,64}$/;
 
-/** 管理员内置审计操作类型常量 */
-export const ADMIN_AUDIT_ACTIONS = [
+/** v2 基础内置管理员审计操作常量（维持 BuiltinAdminAuditAction 与既有静态词典向后兼容） */
+export const CORE_ADMIN_AUDIT_ACTIONS = [
   "admin_login_success",
   "admin_login_failed",
   "admin_logout",
@@ -82,23 +90,50 @@ export const ADMIN_AUDIT_ACTIONS = [
   "admin_sessions_revoked",
   "system_cleanup_triggered",
 ] as const;
-export type BuiltinAdminAuditAction = (typeof ADMIN_AUDIT_ACTIONS)[number];
-/** 允许内置审计动作与合规自定义业务标识（保留自动补全提示） */
-export type AdminAuditAction = BuiltinAdminAuditAction | (string & {});
 
-/** 管理员内置审计目标实体类型常量 */
-export const ADMIN_AUDIT_TARGET_TYPES = [
+/** v3 新增批量治理、流式导出与 Webhook 管理审计动作 */
+export const V3_ADMIN_AUDIT_ACTIONS = [
+  "users_batch_status_updated",
+  "users_batch_sessions_revoked",
+  "users_exported",
+  "audit_logs_exported",
+  "webhook_created",
+  "webhook_updated",
+  "webhook_deleted",
+  "webhook_tested",
+] as const;
+
+/** 管理员内置审计操作类型常量（含 v3 批量/导出/Webhook 8 项新增动作） */
+export const ADMIN_AUDIT_ACTIONS = [
+  ...CORE_ADMIN_AUDIT_ACTIONS,
+  ...V3_ADMIN_AUDIT_ACTIONS,
+] as const;
+export type BuiltinAdminAuditAction = (typeof CORE_ADMIN_AUDIT_ACTIONS)[number];
+export type ExtendedAdminAuditAction = (typeof ADMIN_AUDIT_ACTIONS)[number];
+/** 允许全部内置审计动作（含 v3 新增 8 项）与合规自定义业务标识（保留自动补全提示） */
+export type AdminAuditAction = ExtendedAdminAuditAction | (string & {});
+
+/** v2 基础内置审计目标实体类型常量（维持 BuiltinAdminAuditTargetType 向后兼容） */
+export const CORE_ADMIN_AUDIT_TARGET_TYPES = [
   "user",
   "user_session",
   "admin",
   "admin_session",
   "system",
 ] as const;
+
+/** 管理员内置审计目标实体类型常量（含 v3 新增 webhook 目标类型） */
+export const ADMIN_AUDIT_TARGET_TYPES = [
+  ...CORE_ADMIN_AUDIT_TARGET_TYPES,
+  "webhook",
+] as const;
 export type BuiltinAdminAuditTargetType =
+  (typeof CORE_ADMIN_AUDIT_TARGET_TYPES)[number];
+export type ExtendedAdminAuditTargetType =
   (typeof ADMIN_AUDIT_TARGET_TYPES)[number];
-/** 允许内置目标实体类型与合规自定义业务实体标识（保留自动补全提示） */
+/** 允许全部内置目标实体类型（含 webhook）与合规自定义业务实体标识（保留自动补全提示） */
 export type AdminAuditTargetType =
-  | BuiltinAdminAuditTargetType
+  | ExtendedAdminAuditTargetType
   | (string & {});
 
 /** 管理员审计动作标识校验规则 */
@@ -134,7 +169,10 @@ export const ADMIN_STATUS_LABELS: Record<AdminStatus, string> = {
 };
 
 /** 管理员内置审计动作中文展示标签 */
-export const ADMIN_AUDIT_ACTION_LABELS: Record<BuiltinAdminAuditAction, string> = {
+export const ADMIN_AUDIT_ACTION_LABELS: Record<
+  ExtendedAdminAuditAction,
+  string
+> = {
   admin_login_success: "管理员登录成功",
   admin_login_failed: "管理员登录失败",
   admin_logout: "管理员退出登录",
@@ -152,11 +190,19 @@ export const ADMIN_AUDIT_ACTION_LABELS: Record<BuiltinAdminAuditAction, string> 
   admin_session_revoked: "踢出管理员单条会话",
   admin_sessions_revoked: "下线管理员活跃会话",
   system_cleanup_triggered: "手动触发数据清理",
+  users_batch_status_updated: "批量调整用户状态",
+  users_batch_sessions_revoked: "批量强制下线用户会话",
+  users_exported: "导出用户列表",
+  audit_logs_exported: "导出审计日志",
+  webhook_created: "创建 Webhook 端点",
+  webhook_updated: "更新 Webhook 端点",
+  webhook_deleted: "删除 Webhook 端点",
+  webhook_tested: "触发 Webhook 测试事件",
 };
 
 /** 管理员内置审计目标类型中文展示标签 */
 export const ADMIN_AUDIT_TARGET_LABELS: Record<
-  BuiltinAdminAuditTargetType,
+  ExtendedAdminAuditTargetType,
   string
 > = {
   user: "门户用户",
@@ -164,6 +210,7 @@ export const ADMIN_AUDIT_TARGET_LABELS: Record<
   admin: "管理员账号",
   admin_session: "管理员会话",
   system: "系统运维",
+  webhook: "Webhook 端点",
 };
 
 /** 获取管理员角色可读名称 */
@@ -174,14 +221,14 @@ export function getAdminRoleLabel(role: string): string {
 /** 获取管理员审计动作可读名称（未命中内置词典时透传自定义标识） */
 export function getAdminAuditActionLabel(action: string): string {
   return (
-    ADMIN_AUDIT_ACTION_LABELS[action as BuiltinAdminAuditAction] ?? action
+    ADMIN_AUDIT_ACTION_LABELS[action as ExtendedAdminAuditAction] ?? action
   );
 }
 
 /** 获取管理员审计目标可读名称（未命中内置词典时透传自定义标识） */
 export function getAdminAuditTargetLabel(targetType: string): string {
   return (
-    ADMIN_AUDIT_TARGET_LABELS[targetType as BuiltinAdminAuditTargetType] ??
+    ADMIN_AUDIT_TARGET_LABELS[targetType as ExtendedAdminAuditTargetType] ??
     targetType
   );
 }
@@ -270,6 +317,10 @@ export const adminUserListQuerySchema = z.object({
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
       .default(0)
+  ),
+  cursor: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().max(512, "游标格式无效").optional()
   ),
 });
 export type AdminUserListQueryInput = z.infer<typeof adminUserListQuerySchema>;
@@ -371,6 +422,10 @@ export const adminSecurityLogQuerySchema = z.object({
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
       .default(0)
   ),
+  cursor: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().max(512, "游标格式无效").optional()
+  ),
 });
 export type AdminSecurityLogQueryInput = z.infer<
   typeof adminSecurityLogQuerySchema
@@ -413,6 +468,10 @@ export const adminAuditLogQuerySchema = z.object({
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
       .default(0)
   ),
+  cursor: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().max(512, "游标格式无效").optional()
+  ),
 });
 export type AdminAuditLogQueryInput = z.infer<typeof adminAuditLogQuerySchema>;
 
@@ -447,6 +506,10 @@ export const adminAccountListQuerySchema = z.object({
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
       .default(0)
+  ),
+  cursor: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().max(512, "游标格式无效").optional()
   ),
 });
 export type AdminAccountListQueryInput = z.infer<
@@ -532,9 +595,199 @@ export const adminCleanupTriggerSchema = z.object({
     .min(1)
     .max(3650)
     .optional(),
+  webhookDeliveryRetentionDays: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(3650)
+    .optional(),
   batchSize: z.coerce.number().int().min(1).max(1000).optional(),
   maxBatches: z.coerce.number().int().min(1).max(100).optional(),
 });
 export type AdminCleanupTriggerInput = z.infer<
   typeof adminCleanupTriggerSchema
+>;
+
+const batchUserIdsSchema = z
+  .array(z.string().trim().uuid("无效的用户 ID 格式"), {
+    required_error: "请至少选择一个目标用户",
+  })
+  .min(1, "请至少选择 1 个目标用户")
+  .max(100, "单次批量操作最多支持 100 个用户")
+  .transform((ids) => Array.from(new Set(ids)));
+
+/** 后台批量启用/禁用用户状态请求校验（1~100 去重 UUID） */
+export const adminBatchUserStatusSchema = z.object({
+  userIds: batchUserIdsSchema,
+  status: z.enum(["active", "disabled"], {
+    required_error: "请选择目标账户状态",
+  }),
+  reason: z
+    .string()
+    .trim()
+    .max(200, "操作备注不能超过 200 个字符")
+    .optional(),
+});
+export type AdminBatchUserStatusInput = z.infer<
+  typeof adminBatchUserStatusSchema
+>;
+
+/** 后台批量强制下线用户全端会话请求校验（1~100 去重 UUID） */
+export const adminBatchRevokeSessionsSchema = z.object({
+  userIds: batchUserIdsSchema,
+  reason: z
+    .string()
+    .trim()
+    .max(200, "操作备注不能超过 200 个字符")
+    .optional(),
+});
+export type AdminBatchRevokeSessionsInput = z.infer<
+  typeof adminBatchRevokeSessionsSchema
+>;
+
+/** 后台数据导出格式枚举 */
+export const ADMIN_EXPORT_FORMATS = ["csv", "jsonl"] as const;
+export type AdminExportFormat = (typeof ADMIN_EXPORT_FORMATS)[number];
+
+/** 后台数据导出格式校验（csv | jsonl） */
+export const adminExportFormatSchema = z.enum(ADMIN_EXPORT_FORMATS, {
+  errorMap: () => ({ message: "仅支持 csv 或 jsonl 导出格式" }),
+});
+
+const webhookUrlSchema = z
+  .string({ required_error: "请输入 Webhook 目标地址" })
+  .trim()
+  .min(1, "请输入 Webhook 目标地址")
+  .max(512, "Webhook 目标地址不能超过 512 个字符")
+  .refine((raw) => {
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+      return false;
+    }
+  }, "Webhook 目标地址必须为合法的 https:// 或 http:// URL");
+
+const webhookEventsSchema = z
+  .array(z.enum(WEBHOOK_SUBSCRIBABLE_EVENTS), {
+    required_error: "请至少订阅一个 Webhook 事件",
+  })
+  .min(1, "请至少订阅一个 Webhook 事件")
+  .max(32, "单端点最多订阅 32 项事件")
+  .transform((events) => Array.from(new Set(events)));
+
+/** 后台创建 Webhook 端点请求校验 */
+export const adminCreateWebhookSchema = z.object({
+  name: z
+    .string({ required_error: "请输入端点名称" })
+    .trim()
+    .min(1, "端点名称不能为空")
+    .max(100, "端点名称不能超过 100 个字符"),
+  url: webhookUrlSchema,
+  events: webhookEventsSchema,
+  description: z
+    .string()
+    .trim()
+    .max(256, "端点说明不能超过 256 个字符")
+    .default(""),
+  status: z.enum(WEBHOOK_ENDPOINT_STATUSES).default("active"),
+  timeoutMs: z.coerce
+    .number({ invalid_type_error: "超时时间必须为整数" })
+    .int("超时时间必须为整数")
+    .min(1000, "超时时间不能小于 1000ms")
+    .max(30000, "超时时间不能超过 30000ms")
+    .default(5000),
+  maxRetries: z.coerce
+    .number({ invalid_type_error: "最大重试次数必须为整数" })
+    .int("最大重试次数必须为整数")
+    .min(0, "最大重试次数不能为负数")
+    .max(10, "最大重试次数不能超过 10 次")
+    .default(5),
+});
+export type AdminCreateWebhookInput = z.infer<typeof adminCreateWebhookSchema>;
+
+/** 后台更新 Webhook 端点请求校验 */
+export const adminUpdateWebhookSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1, "端点名称不能为空")
+      .max(100, "端点名称不能超过 100 个字符")
+      .optional(),
+    url: webhookUrlSchema.optional(),
+    events: webhookEventsSchema.optional(),
+    description: z
+      .string()
+      .trim()
+      .max(256, "端点说明不能超过 256 个字符")
+      .optional(),
+    status: z.enum(WEBHOOK_ENDPOINT_STATUSES).optional(),
+    timeoutMs: z.coerce
+      .number({ invalid_type_error: "超时时间必须为整数" })
+      .int("超时时间必须为整数")
+      .min(1000, "超时时间不能小于 1000ms")
+      .max(30000, "超时时间不能超过 30000ms")
+      .optional(),
+    maxRetries: z.coerce
+      .number({ invalid_type_error: "最大重试次数必须为整数" })
+      .int("最大重试次数必须为整数")
+      .min(0, "最大重试次数不能为负数")
+      .max(10, "最大重试次数不能超过 10 次")
+      .optional(),
+    rotateSecret: z.boolean().optional(),
+  })
+  .refine(
+    (data) =>
+      data.name !== undefined ||
+      data.url !== undefined ||
+      data.events !== undefined ||
+      data.description !== undefined ||
+      data.status !== undefined ||
+      data.timeoutMs !== undefined ||
+      data.maxRetries !== undefined ||
+      data.rotateSecret === true,
+    { message: "请至少提供一项需要更新的 Webhook 字段" }
+  );
+export type AdminUpdateWebhookInput = z.infer<typeof adminUpdateWebhookSchema>;
+
+/** 后台 Webhook 投递记录分页查询校验 */
+export const adminWebhookDeliveryListQuerySchema = z.object({
+  endpointId: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().uuid("无效的 Webhook 端点 ID 格式").optional()
+  ),
+  eventType: z.preprocess(
+    emptyToUndefined,
+    z.enum(WEBHOOK_EVENT_TYPES).optional()
+  ),
+  status: z.preprocess(
+    emptyToUndefined,
+    z.enum(["all", ...WEBHOOK_DELIVERY_STATUSES]).default("all")
+  ),
+  limit: z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ invalid_type_error: "limit 必须为整数" })
+      .int("limit 必须为整数")
+      .min(1, "每页条数最少为 1")
+      .max(100, "每页条数最多为 100")
+      .default(20)
+  ),
+  offset: z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ invalid_type_error: "offset 必须为整数" })
+      .int("offset 必须为整数")
+      .min(0, "偏移量不能为负数")
+      .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
+      .default(0)
+  ),
+  cursor: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().max(512, "游标格式无效").optional()
+  ),
+});
+export type AdminWebhookDeliveryListQueryInput = z.infer<
+  typeof adminWebhookDeliveryListQuerySchema
 >;

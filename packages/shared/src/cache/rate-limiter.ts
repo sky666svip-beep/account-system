@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { getServerEnv } from "../config/env";
 import { logger } from "../http/logger";
+import { recordRateLimitBlockMetric } from "../observability/metrics";
 import { buildCacheKey } from "./keys";
 import {
   consumeMemorySlidingWindow,
@@ -281,6 +282,7 @@ export async function checkDualDimensionRateLimit(
       options.ipLimit.windowSeconds
     );
     if (!ipState.allowed) {
+      recordRateLimitBlockMetric(ns || "login", "ip");
       return {
         allowed: false,
         retryAfterSeconds: ipState.retryAfterSeconds,
@@ -294,6 +296,7 @@ export async function checkDualDimensionRateLimit(
       options.emailLimit.windowSeconds
     );
     if (!emailState.allowed) {
+      recordRateLimitBlockMetric(ns || "login", "email");
       return {
         allowed: false,
         retryAfterSeconds: emailState.retryAfterSeconds,
@@ -385,6 +388,7 @@ export async function checkChangePasswordRateLimit(params: {
       IP_CHANGE_PASSWORD_RATE_LIMIT.windowSeconds
     );
     if (!ipState.allowed) {
+      recordRateLimitBlockMetric(ns, "ip");
       return {
         allowed: false,
         retryAfterSeconds: ipState.retryAfterSeconds,
@@ -398,6 +402,7 @@ export async function checkChangePasswordRateLimit(params: {
       SUBJECT_CHANGE_PASSWORD_RATE_LIMIT.windowSeconds
     );
     if (!subjectState.allowed) {
+      recordRateLimitBlockMetric(ns, "subject");
       return {
         allowed: false,
         retryAfterSeconds: subjectState.retryAfterSeconds,

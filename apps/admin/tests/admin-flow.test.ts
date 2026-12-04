@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { NextRequest } from "next/server";
@@ -38,9 +40,14 @@ import {
   adminSessions,
   adminUsers,
   securityAuditLogs,
+  userIdentities,
   users,
   userSessions,
+  webhookDeliveries,
 } from "@account-system/shared/db/schema";
+import { UTF8_BOM } from "@account-system/shared/export";
+import { encodeKeysetCursor } from "@account-system/shared/pagination";
+import { verifyWebhookSignature } from "@account-system/shared/webhooks";
 import {
   enDictionary,
   getLocalizedApiError,
@@ -56,6 +63,9 @@ import {
   verifyAdminSessionToken,
 } from "@/server/auth/admin-jwt";
 import { GET as healthGet } from "@/app/api/health/route";
+import { GET as liveGet } from "@/app/api/live/route";
+import { GET as readyGet } from "@/app/api/ready/route";
+import { GET as metricsGet } from "@/app/api/metrics/route";
 import { POST as loginPost } from "@/app/api/admin/auth/login/route";
 import { POST as logoutPost } from "@/app/api/admin/auth/logout/route";
 import { GET as meGet } from "@/app/api/admin/me/route";
@@ -67,6 +77,8 @@ import {
   GET as usersGet,
   POST as usersPost,
 } from "@/app/api/admin/users/route";
+import { POST as usersBatchStatusPost } from "@/app/api/admin/users/batch-status/route";
+import { POST as usersBatchRevokePost } from "@/app/api/admin/users/batch-revoke-sessions/route";
 import {
   GET as userDetailGet,
   PATCH as userDetailPatch,
@@ -76,6 +88,7 @@ import { POST as userResetPasswordPost } from "@/app/api/admin/users/[userId]/re
 import { DELETE as userSessionDelete } from "@/app/api/admin/users/[userId]/sessions/[sessionId]/route";
 import { POST as userRevokeAllSessionsPost } from "@/app/api/admin/users/[userId]/sessions/revoke-all/route";
 import { GET as auditLogsGet } from "@/app/api/admin/audit-logs/route";
+import { GET as auditLogsExportGet } from "@/app/api/admin/audit-logs/export/route";
 import {
   GET as adminsGet,
   POST as adminsPost,
@@ -84,6 +97,19 @@ import { PATCH as adminDetailPatch } from "@/app/api/admin/admins/[adminId]/rout
 import { POST as adminResetPasswordPost } from "@/app/api/admin/admins/[adminId]/reset-password/route";
 import { POST as adminRevokeSessionsPost } from "@/app/api/admin/admins/[adminId]/revoke-sessions/route";
 import { GET as adminLogsGet } from "@/app/api/admin/admin-logs/route";
+import { GET as adminLogsExportGet } from "@/app/api/admin/admin-logs/export/route";
+import {
+  GET as webhooksGet,
+  POST as webhooksPost,
+} from "@/app/api/admin/webhooks/route";
+import {
+  DELETE as webhookDelete,
+  PATCH as webhookPatch,
+} from "@/app/api/admin/webhooks/[webhookId]/route";
+import { POST as webhookRotateSecretPost } from "@/app/api/admin/webhooks/[webhookId]/rotate-secret/route";
+import { POST as webhookTestPost } from "@/app/api/admin/webhooks/[webhookId]/test/route";
+import { GET as webhookDeliveriesGet } from "@/app/api/admin/webhooks/[webhookId]/deliveries/route";
+import { POST as webhookDeliveryRetryPost } from "@/app/api/admin/webhooks/deliveries/[deliveryId]/retry/route";
 import { GET as systemGet } from "@/app/api/admin/system/route";
 import { POST as systemCleanupPost } from "@/app/api/admin/system/cleanup/route";
 import * as adminSdk from "@/server/sdk";
@@ -121,6 +147,7 @@ function createAdminRequest(
     ip?: string;
     userAgent?: string;
     origin?: string;
+    authorization?: string;
     rawBody?: string;
   }
 ): NextRequest {
@@ -134,6 +161,9 @@ function createAdminRequest(
   }
   if (options?.origin) {
     headers.set("origin", options.origin);
+  }
+  if (options?.authorization) {
+    headers.set("authorization", options.authorization);
   }
   if (options?.cookieToken) {
     const cookieName = options.cookieName ?? getAdminSessionCookieName();
@@ -334,6 +364,56 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
     );
     expect(passUsers.status).toBe(200);
     expect(passUsers.headers.get("x-request-id")).toBeTruthy();
+
+    // Standalone 跨 Host 302 防 CSP 违例回归：保留真实 Host 与可信代理 X-Forwarded-Proto/Host，拦截非法 Host 注入
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    try {
+      process.env.TRUST_PROXY = "false";
+      const ipHostReq = new NextRequest("http://localhost:3001/users", {
+        headers: {
+          host: "127.0.0.1:3001",
+          "x-forwarded-host": "spoofed.evil.example",
+          "x-forwarded-proto": "https",
+        },
+      });
+      const ipHostRes = await middleware(ipHostReq);
+      expect(ipHostRes.status).toBe(302);
+      expect(ipHostRes.headers.get("location")).toBe(
+        "http://127.0.0.1:3001/login?next=%2Fusers"
+      );
+
+      // 非法 Host 注入字符安全回退至 request.url
+      const badHostReq = new NextRequest("http://localhost:3001/users", {
+        headers: { host: "evil.example/path@inject" },
+      });
+      const badHostRes = await middleware(badHostReq);
+      expect(badHostRes.status).toBe(302);
+      expect(badHostRes.headers.get("location")).toBe(
+        "http://localhost:3001/login?next=%2Fusers"
+      );
+
+      // TRUST_PROXY=true 时优先采信反代首项 X-Forwarded-Proto / X-Forwarded-Host
+      process.env.TRUST_PROXY = "true";
+      const proxyReq = new NextRequest("http://localhost:3001/login", {
+        headers: {
+          host: "127.0.0.1:3001",
+          "x-forwarded-proto": "https, http",
+          "x-forwarded-host": "admin.corp.example, internal.local",
+          cookie: `${getAdminSessionCookieName()}=${adminSigned.token}`,
+        },
+      });
+      const proxyRes = await middleware(proxyReq);
+      expect(proxyRes.status).toBe(302);
+      expect(proxyRes.headers.get("location")).toBe(
+        "https://admin.corp.example/overview"
+      );
+    } finally {
+      if (prevTrustProxy === undefined) {
+        delete process.env.TRUST_PROXY;
+      } else {
+        process.env.TRUST_PROXY = prevTrustProxy;
+      }
+    }
   });
 
   it("3. 健康探针、登录防枚举与双维度限流（429 Retry-After）", async () => {
@@ -1286,7 +1366,7 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
     ).toBeGreaterThanOrEqual(1);
   });
 
-  it("8. OpenAPI 3.1.0（v2.0.0）契约文档完整覆盖全部 22 路径、413/429、响应头、AdminApiErrorCode 与次级 Schema", () => {
+  it("8. OpenAPI 3.1.0（v3.0.0）契约文档完整覆盖全部 35 路径、15 项新增操作、413/429、响应头、nextCursor 与 AdminApiErrorCode", () => {
     const specPath = path.resolve(__dirname, "../docs/openapi-admin.json");
     const spec = JSON.parse(readFileSync(specPath, "utf8")) as {
       openapi: string;
@@ -1328,9 +1408,12 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
     };
 
     expect(spec.openapi).toBe("3.1.0");
-    expect(spec.info.version).toBe("2.0.0");
+    expect(spec.info.version).toBe("3.0.0");
     const expectedPathMethods: Record<string, string[]> = {
       "/api/health": ["get"],
+      "/api/live": ["get"],
+      "/api/ready": ["get"],
+      "/api/metrics": ["get"],
       "/api/admin/auth/login": ["post"],
       "/api/admin/auth/logout": ["post"],
       "/api/admin/me": ["get"],
@@ -1339,22 +1422,32 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       "/api/admin/me/sessions/{sessionId}": ["delete"],
       "/api/admin/overview": ["get"],
       "/api/admin/users": ["get", "post"],
+      "/api/admin/users/batch-status": ["post"],
+      "/api/admin/users/batch-revoke-sessions": ["post"],
       "/api/admin/users/{userId}": ["get", "patch"],
       "/api/admin/users/{userId}/status": ["patch"],
       "/api/admin/users/{userId}/reset-password": ["post"],
       "/api/admin/users/{userId}/sessions/{sessionId}": ["delete"],
       "/api/admin/users/{userId}/sessions/revoke-all": ["post"],
       "/api/admin/audit-logs": ["get"],
+      "/api/admin/audit-logs/export": ["get"],
       "/api/admin/admins": ["get", "post"],
       "/api/admin/admins/{adminId}": ["patch"],
       "/api/admin/admins/{adminId}/reset-password": ["post"],
       "/api/admin/admins/{adminId}/revoke-sessions": ["post"],
       "/api/admin/admin-logs": ["get"],
+      "/api/admin/admin-logs/export": ["get"],
+      "/api/admin/webhooks": ["get", "post"],
+      "/api/admin/webhooks/{webhookId}": ["patch", "delete"],
+      "/api/admin/webhooks/{webhookId}/rotate-secret": ["post"],
+      "/api/admin/webhooks/{webhookId}/test": ["post"],
+      "/api/admin/webhooks/{webhookId}/deliveries": ["get"],
+      "/api/admin/webhooks/deliveries/{deliveryId}/retry": ["post"],
       "/api/admin/system": ["get"],
       "/api/admin/system/cleanup": ["post"],
     };
 
-    expect(Object.keys(spec.paths)).toHaveLength(22);
+    expect(Object.keys(spec.paths)).toHaveLength(35);
     for (const [p, methods] of Object.entries(expectedPathMethods)) {
       const pathItem = spec.paths[p];
       expect(pathItem, `缺少路径契约: ${p}`).toBeDefined();
@@ -1374,17 +1467,21 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       }
     }
 
-    // 校验全部 10 个 JSON 写入路由补齐 413 PAYLOAD_TOO_LARGE
+    // 校验全部 14 个 JSON 写入路由补齐 413 PAYLOAD_TOO_LARGE
     const jsonWriteRoutes: Array<[string, string]> = [
       ["/api/admin/auth/login", "post"],
       ["/api/admin/me/change-password", "post"],
       ["/api/admin/users", "post"],
+      ["/api/admin/users/batch-status", "post"],
+      ["/api/admin/users/batch-revoke-sessions", "post"],
       ["/api/admin/users/{userId}", "patch"],
       ["/api/admin/users/{userId}/status", "patch"],
       ["/api/admin/users/{userId}/reset-password", "post"],
       ["/api/admin/admins", "post"],
       ["/api/admin/admins/{adminId}", "patch"],
       ["/api/admin/admins/{adminId}/reset-password", "post"],
+      ["/api/admin/webhooks", "post"],
+      ["/api/admin/webhooks/{webhookId}", "patch"],
       ["/api/admin/system/cleanup", "post"],
     ];
     for (const [routePath, method] of jsonWriteRoutes) {
@@ -1394,12 +1491,18 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       ).toBe("#/components/responses/PayloadTooLargeError");
     }
 
-    // 校验登录与自主改密 429 限流及 Set-Cookie 响应头声明
+    // 校验登录、自主改密与日志导出 429 限流及 Set-Cookie 响应头声明
     expect(
       spec.paths["/api/admin/auth/login"].post.responses?.["429"]?.$ref
     ).toBe("#/components/responses/RateLimitedError");
     expect(
       spec.paths["/api/admin/me/change-password"].post.responses?.["429"]?.$ref
+    ).toBe("#/components/responses/RateLimitedError");
+    expect(
+      spec.paths["/api/admin/audit-logs/export"].get.responses?.["429"]?.$ref
+    ).toBe("#/components/responses/RateLimitedError");
+    expect(
+      spec.paths["/api/admin/admin-logs/export"].get.responses?.["429"]?.$ref
     ).toBe("#/components/responses/RateLimitedError");
     for (const cookieRoute of [
       "/api/admin/auth/login",
@@ -1421,6 +1524,7 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
     // 校验 components.headers 与响应头复用
     expect(Object.keys(spec.components.headers).sort()).toEqual([
       "Cache-Control",
+      "Content-Disposition",
       "Retry-After",
       "Set-Cookie",
       "X-Request-Id",
@@ -1432,7 +1536,7 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       spec.components.responses.RateLimitedError.headers?.["Retry-After"]?.$ref
     ).toBe("#/components/headers/Retry-After");
 
-    // 校验强类型 AdminApiErrorCode 枚举与 ApiError.$ref
+    // 校验强类型 AdminApiErrorCode 枚举与 ApiError.$ref（含 v3 新增错误码）
     const errorCodeEnum = spec.components.schemas.AdminApiErrorCode
       ?.enum as string[];
     expect(Array.isArray(errorCodeEnum)).toBe(true);
@@ -1456,6 +1560,11 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
         "LAST_SUPER_ADMIN_PROTECTED",
         "CANNOT_REVOKE_CURRENT_SESSION",
         "CLEANUP_IN_PROGRESS",
+        "INVALID_CURSOR",
+        "WEBHOOK_URL_FORBIDDEN",
+        "WEBHOOK_NOT_FOUND",
+        "WEBHOOK_DELIVERY_NOT_FOUND",
+        "WEBHOOK_PING_FAILED",
         "RATE_LIMITED",
         "LOGIN_UPDATE_FAILED",
         "PASSWORD_CHANGE_FAILED",
@@ -1471,15 +1580,39 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       "#/components/schemas/AdminApiErrorCode"
     );
 
-    // 校验关键错误码与次级 Schema 约束补全
+    // 校验 5 个游标分页端点均声明 cursor 参数与 400 响应，响应体包含 nextCursor
     for (const paginatedPath of [
       "/api/admin/users",
       "/api/admin/audit-logs",
       "/api/admin/admins",
       "/api/admin/admin-logs",
+      "/api/admin/webhooks/{webhookId}/deliveries",
     ]) {
-      expect(spec.paths[paginatedPath].get.responses?.["400"]).toBeDefined();
+      const op = spec.paths[paginatedPath].get;
+      expect(op.responses?.["400"]).toBeDefined();
+      expect(
+        op.parameters?.some((param) => param.name === "cursor"),
+        `${paginatedPath} 缺少 cursor 查询参数`
+      ).toBe(true);
     }
+    for (const listEnvelopeName of [
+      "AdminUserListEnvelope",
+      "AdminGlobalSecurityLogListEnvelope",
+      "AdminAccountListEnvelope",
+      "AdminAuditLogListEnvelope",
+      "WebhookDeliveryListEnvelope",
+    ]) {
+      const dataProps = (
+        spec.components.schemas[listEnvelopeName].properties as {
+          data: { properties: Record<string, unknown> };
+        }
+      ).data.properties;
+      expect(
+        dataProps.nextCursor,
+        `${listEnvelopeName} 缺少 nextCursor`
+      ).toBeDefined();
+    }
+
     expect(
       spec.paths["/api/admin/users/{userId}"].get.responses?.["403"]
     ).toBeDefined();
@@ -1547,6 +1680,15 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
     expect(spec.components.schemas.AdminDashboardOverviewEnvelope).toBeDefined();
     expect(spec.components.schemas.AdminSystemStatusEnvelope).toBeDefined();
     expect(spec.components.schemas.CleanupResult).toBeDefined();
+    expect(spec.components.schemas.LivenessStatus).toBeDefined();
+    expect(spec.components.schemas.ReadinessStatus).toBeDefined();
+    expect(spec.components.schemas.UserIdentityItem).toBeDefined();
+    expect(spec.components.schemas.WebhookEndpointItem).toBeDefined();
+    expect(spec.components.schemas.WebhookDeliveryItem).toBeDefined();
+    expect(spec.components.schemas.AdminBatchUserStatusEnvelope).toBeDefined();
+    expect(
+      spec.components.schemas.AdminBatchRevokeSessionsEnvelope
+    ).toBeDefined();
   });
 
   it("9. 安全护栏验证：CSRF 跨站拦截、16KB 载荷防 DoS、非法 UUID/404 与 5 分钟活跃时间写削峰", async () => {
@@ -1809,6 +1951,13 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
     expect(typeof adminSdk.AdminServiceError).toBe("function");
     expect(adminSdk.ADMIN_BRAND.name.length).toBeGreaterThan(0);
     expect(typeof adminSdk.logger.info).toBe("function");
+    expect(typeof adminSdk.dispatchAccountEvent).toBe("function");
+    expect(typeof adminSdk.verifyWebhookSignature).toBe("function");
+    expect(typeof adminSdk.encodeKeysetCursor).toBe("function");
+    expect(typeof adminSdk.decodeKeysetCursor).toBe("function");
+    expect(typeof adminSdk.createBatchedExportStream).toBe("function");
+    expect(typeof adminSdk.escapeCsvCell).toBe("function");
+    expect(typeof adminSdk.recordAuthEventMetric).toBe("function");
 
     const superAdmin = await loginAsAdmin(
       DEMO_ADMIN_SEED.email,
@@ -2011,7 +2160,7 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       getLocalizedApiError("UNKNOWN_CUSTOM_CODE", "Safe English fallback", "en")
     ).toBe("Safe English fallback");
 
-    // 校验 getLocalizedPreflightMessage 覆盖全量 15 项预检码（含新增 ALLOWED_ORIGINS_INVALID）
+    // 校验 getLocalizedPreflightMessage 覆盖全量 17 项预检码（含 v3 新增 Webhook 预检码）
     const allPreflightCodes: readonly PreflightCodeKey[] = [
       "JWT_SECRET_TOO_SHORT",
       "JWT_SECRET_PLACEHOLDER",
@@ -2028,6 +2177,8 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       "DEMO_MODE_ENABLED_IN_PRODUCTION",
       "ADMIN_DEMO_MODE_ENABLED_IN_PRODUCTION",
       "SMTP_PASS_PLACEHOLDER",
+      "WEBHOOK_ALLOW_PRIVATE_URLS_IN_PRODUCTION",
+      "WEBHOOK_ENCRYPTION_KEY_WEAK",
     ];
     for (const code of allPreflightCodes) {
       const zhMsg = getLocalizedPreflightMessage(code, "__raw__", "zh");
@@ -2745,4 +2896,1156 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       "RATE_LIMITED"
     );
   });
+
+  it("16. 四列表 Keyset 游标分页无重无漏（含 users.lastLoginAt NULLS LAST 边界）与非法/失配游标 400 INVALID_CURSOR", async () => {
+    const superAdmin = await loginAsAdmin(
+      DEMO_ADMIN_SEED.email,
+      DEMO_ADMIN_SEED.password,
+      { ip: "10.96.0.1" }
+    );
+
+    // 创建 5 名带不同 loginCount / lastLoginAt（含 2 名从未登录 NULL）的专属游标测试用户
+    const cursorTag = "keyset.v3";
+    const createdIds: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const res = await usersPost(
+        createAdminRequest("/api/admin/users", {
+          method: "POST",
+          cookieToken: superAdmin.token,
+          body: {
+            email: `${cursorTag}.u${i}@corp.example`,
+            displayName: `游标测试用户${i}`,
+            password: "KeysetPass123!",
+            status: "active",
+          },
+        }),
+        undefined
+      );
+      expect(res.status).toBe(201);
+      createdIds.push((await res.json()).data.user.id as string);
+    }
+
+    const baseTime = Date.now() - 10_000_000;
+    await Promise.all([
+      db
+        .update(users)
+        .set({ loginCount: 5, lastLoginAt: new Date(baseTime + 1_000) })
+        .where(eq(users.id, createdIds[0])),
+      db
+        .update(users)
+        .set({ loginCount: 5, lastLoginAt: new Date(baseTime + 2_000) })
+        .where(eq(users.id, createdIds[1])),
+      db
+        .update(users)
+        .set({ loginCount: 12, lastLoginAt: new Date(baseTime + 3_000) })
+        .where(eq(users.id, createdIds[2])),
+      db
+        .update(users)
+        .set({ loginCount: 0, lastLoginAt: null })
+        .where(eq(users.id, createdIds[3])),
+      db
+        .update(users)
+        .set({ loginCount: 0, lastLoginAt: null })
+        .where(eq(users.id, createdIds[4])),
+    ]);
+
+    const collectAllUserPages = async (
+      sortBy: "createdAt" | "lastLoginAt" | "loginCount",
+      sortOrder: "asc" | "desc"
+    ): Promise<string[]> => {
+      const ids: string[] = [];
+      let cursor: string | null = null;
+      let guard = 0;
+      while (guard < 20) {
+        guard += 1;
+        const qs = new URLSearchParams({
+          search: cursorTag,
+          sortBy,
+          sortOrder,
+          limit: "2",
+        });
+        if (cursor) {
+          qs.set("cursor", cursor);
+        }
+        const res = await usersGet(
+          createAdminRequest(`/api/admin/users?${qs.toString()}`, {
+            cookieToken: superAdmin.token,
+          }),
+          undefined
+        );
+        expect(res.status).toBe(200);
+        const json = await res.json();
+        const pageUsers = json.data.users as Array<{ id: string }>;
+        ids.push(...pageUsers.map((u) => u.id));
+        if (!json.data.hasMore) {
+          expect(json.data.nextCursor).toBeNull();
+          break;
+        }
+        expect(typeof json.data.nextCursor).toBe("string");
+        cursor = json.data.nextCursor as string;
+      }
+      return ids;
+    };
+
+    // 校验 4 种排序组合（特别是 lastLoginAt ASC/DESC 跨非 NULL 与多个 NULL 分区）100% 无重无漏且与全量顺序完全一致
+    for (const [sortBy, sortOrder] of [
+      ["createdAt", "desc"],
+      ["loginCount", "asc"],
+      ["lastLoginAt", "desc"],
+      ["lastLoginAt", "asc"],
+    ] as const) {
+      const fullRes = await usersGet(
+        createAdminRequest(
+          `/api/admin/users?search=${cursorTag}&sortBy=${sortBy}&sortOrder=${sortOrder}&limit=50`,
+          { cookieToken: superAdmin.token }
+        ),
+        undefined
+      );
+      const expectedIds = (
+        (await fullRes.json()).data.users as Array<{ id: string }>
+      ).map((u) => u.id);
+      expect(expectedIds).toHaveLength(5);
+
+      const keysetIds = await collectAllUserPages(sortBy, sortOrder);
+      expect(keysetIds).toEqual(expectedIds);
+      expect(new Set(keysetIds).size).toBe(5);
+    }
+
+    // 校验其他 3 个列表（audit-logs / admin-logs / admins）游标分页完整无重无漏
+    const walkTimestampCursor = async (
+      endpointPath: string,
+      handler: typeof auditLogsGet | typeof adminLogsGet | typeof adminsGet,
+      listField: "logs" | "admins"
+    ) => {
+      const fullRes = await handler(
+        createAdminRequest(`${endpointPath}?limit=100`, {
+          cookieToken: superAdmin.token,
+        }),
+        undefined
+      );
+      expect(fullRes.status).toBe(200);
+      const fullJson = await fullRes.json();
+      const expectedIds = (
+        fullJson.data[listField] as Array<{ id: string }>
+      ).map((row) => row.id);
+      expect(expectedIds.length).toBeGreaterThanOrEqual(3);
+
+      const collected: string[] = [];
+      let cursor: string | null = null;
+      let rounds = 0;
+      while (rounds < 50 && collected.length < expectedIds.length) {
+        rounds += 1;
+        const qs = new URLSearchParams({ limit: "2" });
+        if (cursor) qs.set("cursor", cursor);
+        const pageRes = await handler(
+          createAdminRequest(`${endpointPath}?${qs.toString()}`, {
+            cookieToken: superAdmin.token,
+          }),
+          undefined
+        );
+        expect(pageRes.status).toBe(200);
+        const pageJson = await pageRes.json();
+        const items = pageJson.data[listField] as Array<{ id: string }>;
+        collected.push(...items.map((item) => item.id));
+        if (!pageJson.data.hasMore) {
+          expect(pageJson.data.nextCursor).toBeNull();
+          break;
+        }
+        cursor = pageJson.data.nextCursor as string;
+      }
+
+      expect(collected.slice(0, expectedIds.length)).toEqual(expectedIds);
+      expect(new Set(collected).size).toBe(collected.length);
+    };
+
+    await walkTimestampCursor("/api/admin/audit-logs", auditLogsGet, "logs");
+    await walkTimestampCursor("/api/admin/admin-logs", adminLogsGet, "logs");
+    await walkTimestampCursor("/api/admin/admins", adminsGet, "admins");
+
+    // 校验非法游标与排序上下文失配游标统一返回 400 INVALID_CURSOR
+    const badCursorRes = await usersGet(
+      createAdminRequest("/api/admin/users?cursor=!!!not-base64!!!", {
+        cookieToken: superAdmin.token,
+      }),
+      undefined
+    );
+    expect(badCursorRes.status).toBe(400);
+    expect((await badCursorRes.json()).error.code).toBe("INVALID_CURSOR");
+
+    const mismatchedCursor = encodeKeysetCursor({
+      sortBy: "createdAt",
+      sortOrder: "desc",
+      value: new Date(),
+      id: createdIds[0],
+    });
+    const mismatchRes = await usersGet(
+      createAdminRequest(
+        `/api/admin/users?sortBy=loginCount&sortOrder=asc&cursor=${encodeURIComponent(mismatchedCursor)}`,
+        { cookieToken: superAdmin.token }
+      ),
+      undefined
+    );
+    expect(mismatchRes.status).toBe(400);
+    expect((await mismatchRes.json()).error.code).toBe("INVALID_CURSOR");
+
+    for (const [ep, fn] of [
+      ["/api/admin/audit-logs", auditLogsGet],
+      ["/api/admin/admin-logs", adminLogsGet],
+      ["/api/admin/admins", adminsGet],
+    ] as const) {
+      const invalidRes = await fn(
+        createAdminRequest(`${ep}?cursor=corrupted_cursor_token`, {
+          cookieToken: superAdmin.token,
+        }),
+        undefined
+      );
+      expect(invalidRes.status, ep).toBe(400);
+      expect((await invalidRes.json()).error.code).toBe("INVALID_CURSOR");
+    }
+  });
+
+  it("17. 安全与操作审计日志流式导出（UTF-8 BOM + CSV 公式注入防线 + JSONL + 独立导出限流 429 + 审计留痕）", async () => {
+    const superAdmin = await loginAsAdmin(
+      DEMO_ADMIN_SEED.email,
+      DEMO_ADMIN_SEED.password,
+      { ip: "10.97.0.1" }
+    );
+
+    // 写入含 OWASP CSV 公式注入载荷的安全日志与管理员操作日志
+    const [demoUser] = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, DEMO_USER_SEED.email))
+      .limit(1);
+
+    const formulaTag = "EXPORT_CSV_FORMULA_GUARD";
+    await db.insert(securityAuditLogs).values([
+      {
+        id: uuidv7(),
+        userId: demoUser.id,
+        eventType: "login_failed",
+        status: "failure",
+        ipAddress: "198.51.100.201",
+        deviceLabel: "+1+1 Browser",
+        detail: `=CMD|' /C calc'!A0 ${formulaTag}`,
+        createdAt: new Date(),
+      },
+      {
+        id: uuidv7(),
+        userId: demoUser.id,
+        eventType: "profile_updated",
+        status: "success",
+        ipAddress: "198.51.100.202",
+        deviceLabel: "@SUM(1,2)",
+        detail: `+1+1,${formulaTag}`,
+        createdAt: new Date(),
+      },
+    ]);
+
+    await adminAuditRepositoryRecordForTest(
+      superAdmin.adminId,
+      `=HYPERLINK("http://evil.example","${formulaTag}")`
+    );
+
+    // 17.1 非法 format 校验返回 400 VALIDATION_ERROR
+    const badFormatRes = await auditLogsExportGet(
+      createAdminRequest("/api/admin/audit-logs/export?format=xlsx", {
+        cookieToken: superAdmin.token,
+      }),
+      undefined
+    );
+    expect(badFormatRes.status).toBe(400);
+    expect((await badFormatRes.json()).error.code).toBe("VALIDATION_ERROR");
+
+    // 17.2 安全日志 CSV 流式导出：UTF-8 BOM 原始字节（0xEF 0xBB 0xBF）+ 响应头 + 公式注入前置单引号中和
+    const secCsvRes = await auditLogsExportGet(
+      createAdminRequest(
+        `/api/admin/audit-logs/export?format=csv&search=${formulaTag}`,
+        { cookieToken: superAdmin.token }
+      ),
+      undefined
+    );
+    expect(secCsvRes.status).toBe(200);
+    expect(secCsvRes.headers.get("content-type")).toBe(
+      "text/csv; charset=utf-8"
+    );
+    expect(secCsvRes.headers.get("content-disposition")).toMatch(
+      /^attachment; filename="security-audit-logs-\d{4}-\d{2}-\d{2}\.csv"$/
+    );
+    expect(secCsvRes.headers.get("x-request-id")).toBeTruthy();
+    expect(secCsvRes.headers.get("cache-control")).toBe("no-store");
+
+    // Fetch Response.text() 按 WHATWG 规范会自动剥离前导 BOM，须直接检验原始字节流
+    const secCsvBuf = Buffer.from(await secCsvRes.arrayBuffer());
+    expect(Array.from(secCsvBuf.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+    const secCsvText = secCsvBuf.toString("utf8");
+    expect(secCsvText.startsWith(UTF8_BOM)).toBe(true);
+    expect(secCsvText).toContain("'=CMD|' /C calc'!A0");
+    expect(secCsvText).toContain("'+1+1 Browser");
+    expect(secCsvText).toContain("'@SUM(1,2)");
+    expect(secCsvText).toContain(`"'+1+1,${formulaTag}"`);
+
+    // 17.3 安全日志 JSONL 流式导出：每行均为合法 JSON 对象
+    const secJsonlRes = await auditLogsExportGet(
+      createAdminRequest(
+        `/api/admin/audit-logs/export?format=jsonl&search=${formulaTag}`,
+        { cookieToken: superAdmin.token }
+      ),
+      undefined
+    );
+    expect(secJsonlRes.status).toBe(200);
+    expect(secJsonlRes.headers.get("content-type")).toBe(
+      "application/x-ndjson; charset=utf-8"
+    );
+    const secJsonlLines = (await secJsonlRes.text())
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(secJsonlLines).toHaveLength(2);
+    const parsedSecLines = secJsonlLines.map((line) => JSON.parse(line));
+    expect(parsedSecLines.every((item) => typeof item.id === "string")).toBe(
+      true
+    );
+
+    // 17.4 管理员操作日志 CSV & JSONL 流式导出
+    const adminCsvRes = await adminLogsExportGet(
+      createAdminRequest(
+        `/api/admin/admin-logs/export?format=csv&search=${formulaTag}`,
+        { cookieToken: superAdmin.token }
+      ),
+      undefined
+    );
+    expect(adminCsvRes.status).toBe(200);
+    expect(adminCsvRes.headers.get("content-disposition")).toMatch(
+      /^attachment; filename="admin-audit-logs-\d{4}-\d{2}-\d{2}\.csv"$/
+    );
+    const adminCsvBuf = Buffer.from(await adminCsvRes.arrayBuffer());
+    expect(Array.from(adminCsvBuf.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+    const adminCsvText = adminCsvBuf.toString("utf8");
+    expect(adminCsvText.startsWith(UTF8_BOM)).toBe(true);
+    expect(adminCsvText).toContain(`"'=HYPERLINK(""http://evil.example"",""${formulaTag}"")"`);
+
+    const adminJsonlRes = await adminLogsExportGet(
+      createAdminRequest(
+        `/api/admin/admin-logs/export?format=jsonl&search=${formulaTag}`,
+        { cookieToken: superAdmin.token }
+      ),
+      undefined
+    );
+    expect(adminJsonlRes.status).toBe(200);
+    const adminJsonlLines = (await adminJsonlRes.text())
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(adminJsonlLines).toHaveLength(1);
+    expect(JSON.parse(adminJsonlLines[0]).action).toBe("user_profile_updated");
+
+    // 确认已自动写入 audit_logs_exported 管理员操作审计日志
+    const exportLogsRes = await adminLogsGet(
+      createAdminRequest("/api/admin/admin-logs?action=audit_logs_exported", {
+        cookieToken: superAdmin.token,
+      }),
+      undefined
+    );
+    expect(exportLogsRes.status).toBe(200);
+    expect((await exportLogsRes.json()).data.total).toBeGreaterThanOrEqual(4);
+
+    // 17.5 独立导出限流校验：每管理员 5 分钟最多 10 次，第 11 次触发 429 RATE_LIMITED + Retry-After
+    clearMemoryCache();
+    for (let i = 0; i < 10; i += 1) {
+      const okExportRes = await auditLogsExportGet(
+        createAdminRequest(
+          `/api/admin/audit-logs/export?format=jsonl&search=${formulaTag}`,
+          { cookieToken: superAdmin.token }
+        ),
+        undefined
+      );
+      expect(okExportRes.status, `第 ${i + 1} 次导出应放行`).toBe(200);
+      await okExportRes.text();
+    }
+
+    const blockedExportRes = await auditLogsExportGet(
+      createAdminRequest("/api/admin/audit-logs/export?format=csv", {
+        cookieToken: superAdmin.token,
+      }),
+      undefined
+    );
+    expect(blockedExportRes.status).toBe(429);
+    expect(blockedExportRes.headers.get("retry-after")).toBeTruthy();
+    expect((await blockedExportRes.json()).error.code).toBe("RATE_LIMITED");
+  });
+
+  it("18. 后台用户批量治理（batch-status / batch-revoke-sessions 单事务 + 跨端缓存与黑名单联动）+ 外部身份详情 linkedIdentities", async () => {
+    const superAdmin = await loginAsAdmin(
+      DEMO_ADMIN_SEED.email,
+      DEMO_ADMIN_SEED.password,
+      { ip: "10.98.0.1" }
+    );
+    const auditorSession = await loginAsAdmin(
+      "sec.auditor@portal.io",
+      "AuditorPass123!",
+      { ip: "10.98.0.2" }
+    );
+
+    const createBulkUser = async (
+      email: string,
+      status: "active" | "disabled"
+    ) => {
+      const res = await usersPost(
+        createAdminRequest("/api/admin/users", {
+          method: "POST",
+          cookieToken: superAdmin.token,
+          body: {
+            email,
+            displayName: email.split("@")[0],
+            password: "BulkUserPass123!",
+            status,
+          },
+        }),
+        undefined
+      );
+      expect(res.status).toBe(201);
+      return (await res.json()).data.user.id as string;
+    };
+
+    const activeUser1 = await createBulkUser("bulk.a1@corp.example", "active");
+    const activeUser2 = await createBulkUser("bulk.a2@corp.example", "active");
+    const alreadyDisabled = await createBulkUser(
+      "bulk.d1@corp.example",
+      "disabled"
+    );
+    const missingUserId = uuidv7();
+
+    // 预置门户资料缓存与活跃会话
+    const s1 = uuidv7();
+    const s2 = uuidv7();
+    const expiresAt = new Date(Date.now() + 3_600_000);
+    await db.insert(userSessions).values([
+      {
+        id: s1,
+        userId: activeUser1,
+        sessionVersion: 1,
+        ipAddress: "198.51.100.11",
+        userAgent: "Chrome/126",
+        deviceLabel: "Chrome · Windows",
+        deviceType: "desktop",
+        expiresAt,
+      },
+      {
+        id: s2,
+        userId: activeUser2,
+        sessionVersion: 1,
+        ipAddress: "198.51.100.12",
+        userAgent: "Safari/17",
+        deviceLabel: "Safari · macOS",
+        deviceType: "desktop",
+        expiresAt,
+      },
+    ]);
+    await Promise.all([
+      cacheClient.set(buildPortalProfileCacheKey(activeUser1), "cached", 600),
+      cacheClient.set(buildPortalProfileCacheKey(activeUser2), "cached", 600),
+    ]);
+
+    // 18.1 auditor 无权调用批量写接口 -> 403 FORBIDDEN
+    expect(
+      (
+        await usersBatchStatusPost(
+          createAdminRequest("/api/admin/users/batch-status", {
+            method: "POST",
+            cookieToken: auditorSession.token,
+            body: { userIds: [activeUser1], status: "disabled" },
+          }),
+          undefined
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await usersBatchRevokePost(
+          createAdminRequest("/api/admin/users/batch-revoke-sessions", {
+            method: "POST",
+            cookieToken: auditorSession.token,
+            body: { userIds: [activeUser1] },
+          }),
+          undefined
+        )
+      ).status
+    ).toBe(403);
+
+    // 18.2 批量禁用：2 更新、1 跳过、1 缺失，同步清缓存、写黑名单、递增版本并双侧留痕
+    const batchDisableRes = await usersBatchStatusPost(
+      createAdminRequest("/api/admin/users/batch-status", {
+        method: "POST",
+        cookieToken: superAdmin.token,
+        body: {
+          userIds: [
+            activeUser1,
+            activeUser2,
+            activeUser1, // 测试自动去重
+            alreadyDisabled,
+            missingUserId,
+          ],
+          status: "disabled",
+          reason: "批量风控封禁演练",
+        },
+      }),
+      undefined
+    );
+    expect(batchDisableRes.status).toBe(200);
+    const batchDisableJson = (await batchDisableRes.json()).data;
+    expect(batchDisableJson.requestedCount).toBe(4);
+    expect(batchDisableJson.updatedCount).toBe(2);
+    expect(batchDisableJson.skippedCount).toBe(1);
+    expect(batchDisableJson.status).toBe("disabled");
+    expect(batchDisableJson.failures).toEqual([
+      expect.objectContaining({
+        userId: missingUserId,
+        code: "USER_NOT_FOUND",
+      }),
+    ]);
+
+    expect(
+      await cacheClient.exists(buildPortalProfileCacheKey(activeUser1))
+    ).toBe(false);
+    expect(
+      await cacheClient.exists(buildPortalProfileCacheKey(activeUser2))
+    ).toBe(false);
+    expect(await cacheClient.exists(buildPortalRevokedTokenKey(s1))).toBe(true);
+    expect(await cacheClient.exists(buildPortalRevokedTokenKey(s2))).toBe(true);
+
+    // 18.3 批量恢复启用
+    const batchEnableRes = await usersBatchStatusPost(
+      createAdminRequest("/api/admin/users/batch-status", {
+        method: "POST",
+        cookieToken: superAdmin.token,
+        body: {
+          userIds: [activeUser1, activeUser2],
+          status: "active",
+        },
+      }),
+      undefined
+    );
+    expect(batchEnableRes.status).toBe(200);
+    expect((await batchEnableRes.json()).data.updatedCount).toBe(2);
+
+    // 18.4 批量强制下线会话
+    const s3 = uuidv7();
+    const s4 = uuidv7();
+    await db.insert(userSessions).values([
+      {
+        id: s3,
+        userId: activeUser1,
+        sessionVersion: 2,
+        ipAddress: "198.51.100.13",
+        userAgent: "Firefox/128",
+        deviceLabel: "Firefox · Linux",
+        deviceType: "desktop",
+        expiresAt,
+      },
+      {
+        id: s4,
+        userId: activeUser2,
+        sessionVersion: 2,
+        ipAddress: "198.51.100.14",
+        userAgent: "Edge/126",
+        deviceLabel: "Edge · Windows",
+        deviceType: "desktop",
+        expiresAt,
+      },
+    ]);
+    await cacheClient.set(buildPortalProfileCacheKey(activeUser1), "cached", 600);
+
+    const batchRevokeRes = await usersBatchRevokePost(
+      createAdminRequest("/api/admin/users/batch-revoke-sessions", {
+        method: "POST",
+        cookieToken: superAdmin.token,
+        body: {
+          userIds: [activeUser1, activeUser2, missingUserId],
+          reason: "批量应急会话重置",
+        },
+      }),
+      undefined
+    );
+    expect(batchRevokeRes.status).toBe(200);
+    const batchRevokeJson = (await batchRevokeRes.json()).data;
+    expect(batchRevokeJson.requestedCount).toBe(3);
+    expect(batchRevokeJson.affectedUserCount).toBe(2);
+    expect(batchRevokeJson.revokedSessionCount).toBe(2);
+    expect(batchRevokeJson.failures).toHaveLength(1);
+    expect(
+      await cacheClient.exists(buildPortalProfileCacheKey(activeUser1))
+    ).toBe(false);
+    expect(await cacheClient.exists(buildPortalRevokedTokenKey(s3))).toBe(true);
+    expect(await cacheClient.exists(buildPortalRevokedTokenKey(s4))).toBe(true);
+
+    // 18.5 GET /api/admin/users/[userId] 联查 user_identities 返回 linkedIdentities
+    await db.insert(userIdentities).values([
+      {
+        id: uuidv7(),
+        userId: activeUser1,
+        provider: "github",
+        providerAccountId: "gh-987654",
+        providerEmail: "bulk.a1@github.example",
+        emailVerified: true,
+        displayName: "Bulk A1 GitHub",
+        avatarUrl: "https://avatars.example.com/u/987654",
+      },
+      {
+        id: uuidv7(),
+        userId: activeUser1,
+        provider: "oidc",
+        providerAccountId: "oidc-sub-001",
+        providerEmail: "bulk.a1@corp.example",
+        emailVerified: false,
+        displayName: "Corp SSO",
+        avatarUrl: null,
+      },
+    ]);
+
+    const detailRes = await userDetailGet(
+      createAdminRequest(`/api/admin/users/${activeUser1}`, {
+        cookieToken: superAdmin.token,
+      }),
+      { params: Promise.resolve({ userId: activeUser1 }) }
+    );
+    expect(detailRes.status).toBe(200);
+    const detailData = (await detailRes.json()).data;
+    expect(detailData.linkedIdentities).toHaveLength(2);
+    expect(
+      detailData.linkedIdentities.map((item: { provider: string }) => item.provider).sort()
+    ).toEqual(["github", "oidc"]);
+    expect(detailData.user.sessionVersion).toBe(3);
+  });
+
+  it("19. Webhook 完整 CRUD、RBAC、SSRF 拦截、本地 Mock Server 真实 HMAC-SHA256 验签、事件分发、密钥轮换与死信重投", async () => {
+    const superAdmin = await loginAsAdmin(
+      DEMO_ADMIN_SEED.email,
+      DEMO_ADMIN_SEED.password,
+      { ip: "10.99.0.1" }
+    );
+    const auditorSession = await loginAsAdmin(
+      "sec.auditor@portal.io",
+      "AuditorPass123!",
+      { ip: "10.99.0.2" }
+    );
+
+    // 19.1 SSRF 拦截校验（默认未开启 WEBHOOK_ALLOW_PRIVATE_URLS 时严拒 HTTP/回环/云元数据地址）
+    const prevAllowPrivate = process.env.WEBHOOK_ALLOW_PRIVATE_URLS;
+    delete process.env.WEBHOOK_ALLOW_PRIVATE_URLS;
+    resetServerEnvCache();
+
+    const ssrfLoopbackRes = await webhooksPost(
+      createAdminRequest("/api/admin/webhooks", {
+        method: "POST",
+        cookieToken: superAdmin.token,
+        body: {
+          name: "SSRF 回环测试",
+          url: "http://127.0.0.1:9999/hook",
+          events: ["*"],
+        },
+      }),
+      undefined
+    );
+    expect(ssrfLoopbackRes.status).toBe(400);
+    expect((await ssrfLoopbackRes.json()).error.code).toBe(
+      "WEBHOOK_URL_FORBIDDEN"
+    );
+
+    const ssrfMetadataRes = await webhooksPost(
+      createAdminRequest("/api/admin/webhooks", {
+        method: "POST",
+        cookieToken: superAdmin.token,
+        body: {
+          name: "SSRF 元数据测试",
+          url: "https://169.254.169.254/latest/meta-data",
+          events: ["user.created"],
+        },
+      }),
+      undefined
+    );
+    expect(ssrfMetadataRes.status).toBe(400);
+    expect((await ssrfMetadataRes.json()).error.code).toBe(
+      "WEBHOOK_URL_FORBIDDEN"
+    );
+
+    // 19.2 启动本地真实 Node HTTP 接收器，验证真实 POST 请求与 HMAC-SHA256 签名
+    interface ReceivedWebhookRequest {
+      event: string;
+      deliveryId: string;
+      timestamp: string;
+      signature: string;
+      rawBody: string;
+    }
+    const receivedRequests: ReceivedWebhookRequest[] = [];
+    let mockResponseStatus = 200;
+
+    const mockServer = createServer(
+      (req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const rawBody = Buffer.concat(chunks).toString("utf8");
+          receivedRequests.push({
+            event: String(req.headers["x-webhook-event"] ?? ""),
+            deliveryId: String(req.headers["x-webhook-id"] ?? ""),
+            timestamp: String(req.headers["x-webhook-timestamp"] ?? ""),
+            signature: String(req.headers["x-webhook-signature"] ?? ""),
+            rawBody,
+          });
+          res.statusCode = mockResponseStatus;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ received: mockResponseStatus === 200 }));
+        });
+      }
+    );
+
+    await new Promise<void>((resolve) => {
+      mockServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = mockServer.address() as AddressInfo;
+    const mockHookUrl = `http://127.0.0.1:${address.port}/webhook-sink`;
+
+    let createdWebhookId = "";
+    try {
+      process.env.WEBHOOK_ALLOW_PRIVATE_URLS = "true";
+      resetServerEnvCache();
+
+      // auditor 仅可读，写接口返回 403
+      expect(
+        (
+          await webhooksGet(
+            createAdminRequest("/api/admin/webhooks", {
+              cookieToken: auditorSession.token,
+            }),
+            undefined
+          )
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await webhooksPost(
+            createAdminRequest("/api/admin/webhooks", {
+              method: "POST",
+              cookieToken: auditorSession.token,
+              body: {
+                name: "越权创建",
+                url: mockHookUrl,
+                events: ["*"],
+              },
+            }),
+            undefined
+          )
+        ).status
+      ).toBe(403);
+
+      // 创建 Webhook 端点 -> 201 一次性返回明文 secret
+      const createWhRes = await webhooksPost(
+        createAdminRequest("/api/admin/webhooks", {
+          method: "POST",
+          cookieToken: superAdmin.token,
+          body: {
+            name: "本地签名验收端",
+            url: mockHookUrl,
+            events: ["user.created", "user.disabled", "user.sessions_revoked"],
+            description: "v3 自动化测试接收端",
+            timeoutMs: 3000,
+            maxRetries: 2,
+          },
+        }),
+        undefined
+      );
+      expect(createWhRes.status).toBe(201);
+      const createWhJson = (await createWhRes.json()).data;
+      createdWebhookId = createWhJson.endpoint.id as string;
+      const initialSecret = createWhJson.secret as string;
+      expect(initialSecret.startsWith("whsec_")).toBe(true);
+      expect(createWhJson.endpoint.secretPrefix).toBe(
+        initialSecret.slice(0, 14)
+      );
+
+      // 列表查询绝不泄露明文 secret 或 secretEncrypted
+      const listWhRes = await webhooksGet(
+        createAdminRequest("/api/admin/webhooks", {
+          cookieToken: superAdmin.token,
+        }),
+        undefined
+      );
+      expect(listWhRes.status).toBe(200);
+      const listWhText = await listWhRes.text();
+      expect(listWhText).not.toContain(initialSecret);
+      expect(listWhText).not.toContain("secretEncrypted");
+
+      // 即时测试 Ping -> 200 delivered，且本地接收端真实收到带有效 HMAC-SHA256 签名请求
+      const pingRes = await webhookTestPost(
+        createAdminRequest(`/api/admin/webhooks/${createdWebhookId}/test`, {
+          method: "POST",
+          cookieToken: superAdmin.token,
+        }),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(pingRes.status).toBe(200);
+      const pingData = (await pingRes.json()).data;
+      expect(pingData.status).toBe("delivered");
+      expect(pingData.httpStatus).toBe(200);
+      expect(receivedRequests.length).toBe(1);
+      expect(receivedRequests[0].event).toBe("webhook.ping");
+      expect(
+        verifyWebhookSignature({
+          rawBody: receivedRequests[0].rawBody,
+          signatureHeader: receivedRequests[0].signature,
+          secret: initialSecret,
+        })
+      ).toMatchObject({ valid: true });
+
+      // 后台代建用户自动非阻断触发 user.created Webhook 并通过签名校验
+      const whUserRes = await usersPost(
+        createAdminRequest("/api/admin/users", {
+          method: "POST",
+          cookieToken: superAdmin.token,
+          body: {
+            email: "webhook.trigger@corp.example",
+            displayName: "Webhook触发用户",
+            password: "WhTriggerPass123!",
+          },
+        }),
+        undefined
+      );
+      expect(whUserRes.status).toBe(201);
+
+      // 等待异步非阻断首次投递抵达本地 mock server（最长 2s）
+      for (let wait = 0; wait < 40 && receivedRequests.length < 2; wait += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const userCreatedHook = receivedRequests.find(
+        (r) => r.event === "user.created"
+      );
+      expect(userCreatedHook).toBeDefined();
+      expect(
+        verifyWebhookSignature({
+          rawBody: userCreatedHook!.rawBody,
+          signatureHeader: userCreatedHook!.signature,
+          secret: initialSecret,
+        })
+      ).toMatchObject({ valid: true });
+
+      // 轮换签名密钥 -> 旧密钥失效、新密钥验签通过
+      const rotateRes = await webhookRotateSecretPost(
+        createAdminRequest(
+          `/api/admin/webhooks/${createdWebhookId}/rotate-secret`,
+          {
+            method: "POST",
+            cookieToken: superAdmin.token,
+          }
+        ),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(rotateRes.status).toBe(200);
+      const rotatedData = (await rotateRes.json()).data;
+      const rotatedSecret = rotatedData.secret as string;
+      expect(rotatedSecret).not.toBe(initialSecret);
+      expect(rotatedData.endpoint.secretPrefix).toBe(
+        rotatedSecret.slice(0, 14)
+      );
+
+      const pingAfterRotate = await webhookTestPost(
+        createAdminRequest(`/api/admin/webhooks/${createdWebhookId}/test`, {
+          method: "POST",
+          cookieToken: superAdmin.token,
+        }),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(pingAfterRotate.status).toBe(200);
+      const lastHook = receivedRequests[receivedRequests.length - 1];
+      expect(
+        verifyWebhookSignature({
+          rawBody: lastHook.rawBody,
+          signatureHeader: lastHook.signature,
+          secret: rotatedSecret,
+        })
+      ).toMatchObject({ valid: true });
+      expect(
+        verifyWebhookSignature({
+          rawBody: lastHook.rawBody,
+          signatureHeader: lastHook.signature,
+          secret: initialSecret,
+        }).valid
+      ).toBe(false);
+
+      // 模拟下游 500 失败落入 dead_letter，随后恢复 200 并通过 retry 接口手动重投成功
+      mockResponseStatus = 500;
+      const failPingRes = await webhookTestPost(
+        createAdminRequest(`/api/admin/webhooks/${createdWebhookId}/test`, {
+          method: "POST",
+          cookieToken: superAdmin.token,
+        }),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(failPingRes.status).toBe(200);
+      const failPingData = (await failPingRes.json()).data;
+      expect(failPingData.status).toBe("dead_letter");
+      expect(failPingData.httpStatus).toBe(500);
+      const failedDeliveryId = failPingData.deliveryId as string;
+
+      // 投递记录筛选 + 游标分页校验
+      const deadListRes = await webhookDeliveriesGet(
+        createAdminRequest(
+          `/api/admin/webhooks/${createdWebhookId}/deliveries?status=dead_letter&limit=10`,
+          { cookieToken: auditorSession.token }
+        ),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(deadListRes.status).toBe(200);
+      const deadListData = (await deadListRes.json()).data;
+      expect(deadListData.total).toBe(1);
+      expect(deadListData.deliveries[0].id).toBe(failedDeliveryId);
+
+      const allDeliveriesPage1 = await webhookDeliveriesGet(
+        createAdminRequest(
+          `/api/admin/webhooks/${createdWebhookId}/deliveries?limit=2`,
+          { cookieToken: superAdmin.token }
+        ),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      const p1Json = (await allDeliveriesPage1.json()).data;
+      expect(p1Json.hasMore).toBe(true);
+      expect(typeof p1Json.nextCursor).toBe("string");
+      const allDeliveriesPage2 = await webhookDeliveriesGet(
+        createAdminRequest(
+          `/api/admin/webhooks/${createdWebhookId}/deliveries?limit=2&cursor=${encodeURIComponent(p1Json.nextCursor)}`,
+          { cookieToken: superAdmin.token }
+        ),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(allDeliveriesPage2.status).toBe(200);
+      const p2Ids = (await allDeliveriesPage2.json()).data.deliveries.map(
+        (d: { id: string }) => d.id
+      );
+      expect(p2Ids).not.toContain(p1Json.deliveries[0].id);
+
+      // 恢复下游 200 并手动重投 dead_letter 记录
+      mockResponseStatus = 200;
+      const retryRes = await webhookDeliveryRetryPost(
+        createAdminRequest(
+          `/api/admin/webhooks/deliveries/${failedDeliveryId}/retry`,
+          {
+            method: "POST",
+            cookieToken: superAdmin.token,
+          }
+        ),
+        { params: Promise.resolve({ deliveryId: failedDeliveryId }) }
+      );
+      expect(retryRes.status).toBe(200);
+      const retriedDelivery = (await retryRes.json()).data.delivery;
+      expect(retriedDelivery.status).toBe("delivered");
+      expect(retriedDelivery.httpStatus ?? retriedDelivery.lastHttpStatus).toBe(
+        200
+      );
+      expect(retriedDelivery.attemptCount).toBe(2);
+
+      // PATCH 更新端点信息 + 审计日志严禁含明文密钥
+      const patchWhRes = await webhookPatch(
+        createAdminRequest(`/api/admin/webhooks/${createdWebhookId}`, {
+          method: "PATCH",
+          cookieToken: superAdmin.token,
+          body: {
+            name: "本地签名验收端（已停用）",
+            status: "disabled",
+            events: ["*"],
+          },
+        }),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(patchWhRes.status).toBe(200);
+      expect((await patchWhRes.json()).data.endpoint).toMatchObject({
+        name: "本地签名验收端（已停用）",
+        status: "disabled",
+        events: ["*"],
+      });
+
+      const auditText = JSON.stringify(await db.select().from(adminAuditLogs));
+      expect(auditText).not.toContain(initialSecret);
+      expect(auditText).not.toContain(rotatedSecret);
+
+      // DELETE 级联删除端点及投递记录，重复删除返回 404 WEBHOOK_NOT_FOUND
+      const deleteWhRes = await webhookDelete(
+        createAdminRequest(`/api/admin/webhooks/${createdWebhookId}`, {
+          method: "DELETE",
+          cookieToken: superAdmin.token,
+        }),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(deleteWhRes.status).toBe(200);
+      expect((await deleteWhRes.json()).data.deletedId).toBe(createdWebhookId);
+
+      const remainingDeliveries = await db
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.endpointId, createdWebhookId));
+      expect(remainingDeliveries).toHaveLength(0);
+
+      const missingRetryRes = await webhookDeliveryRetryPost(
+        createAdminRequest(
+          `/api/admin/webhooks/deliveries/${failedDeliveryId}/retry`,
+          {
+            method: "POST",
+            cookieToken: superAdmin.token,
+          }
+        ),
+        { params: Promise.resolve({ deliveryId: failedDeliveryId }) }
+      );
+      expect(missingRetryRes.status).toBe(404);
+      expect((await missingRetryRes.json()).error.code).toBe(
+        "WEBHOOK_DELIVERY_NOT_FOUND"
+      );
+
+      const deleteAgainRes = await webhookDelete(
+        createAdminRequest(`/api/admin/webhooks/${createdWebhookId}`, {
+          method: "DELETE",
+          cookieToken: superAdmin.token,
+        }),
+        { params: Promise.resolve({ webhookId: createdWebhookId }) }
+      );
+      expect(deleteAgainRes.status).toBe(404);
+      expect((await deleteAgainRes.json()).error.code).toBe("WEBHOOK_NOT_FOUND");
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      if (prevAllowPrivate === undefined) {
+        delete process.env.WEBHOOK_ALLOW_PRIVATE_URLS;
+      } else {
+        process.env.WEBHOOK_ALLOW_PRIVATE_URLS = prevAllowPrivate;
+      }
+      resetServerEnvCache();
+    }
+  });
+
+  it("20. 云原生探针（/api/live、/api/ready）、Bearer 鉴权 Prometheus /api/metrics 与 /api/admin/system v3 扩展监控", async () => {
+    const superAdmin = await loginAsAdmin(
+      DEMO_ADMIN_SEED.email,
+      DEMO_ADMIN_SEED.password,
+      { ip: "10.100.0.1" }
+    );
+
+    // 20.1 K8s 存活探针 /api/live
+    const liveRes = await liveGet(createAdminRequest("/api/live"));
+    expect(liveRes.status).toBe(200);
+    expect(liveRes.headers.get("x-request-id")).toBeTruthy();
+    expect(liveRes.headers.get("cache-control")).toBe("no-store");
+    const liveJson = await liveRes.json();
+    expect(liveJson.status).toBe("alive");
+    expect(liveJson.app).toBe("admin");
+
+    // 20.2 K8s 就绪探针 /api/ready
+    const readyRes = await readyGet(createAdminRequest("/api/ready"));
+    expect(readyRes.status).toBe(200);
+    const readyJson = await readyRes.json();
+    expect(readyJson.status).toBe("ready");
+    expect(readyJson.app).toBe("admin");
+    expect(readyJson.db).toBe("up");
+    expect(readyJson.redis).toBe("up");
+
+    // 20.3 /api/metrics 默认未配置 METRICS_BEARER_TOKEN 时返回 404 METRICS_DISABLED
+    const prevMetricsToken = process.env.METRICS_BEARER_TOKEN;
+    try {
+      delete process.env.METRICS_BEARER_TOKEN;
+      resetServerEnvCache();
+      clearMemoryCache();
+
+      const disabledMetricsRes = await metricsGet(
+        createAdminRequest("/api/metrics")
+      );
+      expect(disabledMetricsRes.status).toBe(404);
+      expect((await disabledMetricsRes.json()).error.code).toBe(
+        "METRICS_DISABLED"
+      );
+
+      const sysDisabledRes = await systemGet(
+        createAdminRequest("/api/admin/system", {
+          cookieToken: superAdmin.token,
+        }),
+        undefined
+      );
+      expect(sysDisabledRes.status).toBe(200);
+      const sysDisabledData = (await sysDisabledRes.json()).data;
+      expect(sysDisabledData.runtime.metricsEnabled).toBe(false);
+      expect(typeof sysDisabledData.runtime.webhookDeliveryRetentionDays).toBe(
+        "number"
+      );
+      expect(typeof sysDisabledData.tables.userIdentities).toBe("number");
+      expect(typeof sysDisabledData.tables.webhookEndpoints).toBe("number");
+      expect(typeof sysDisabledData.tables.webhookDeliveries).toBe("number");
+      expect(typeof sysDisabledData.tables.deadLetterWebhookDeliveries).toBe(
+        "number"
+      );
+
+      // 配置 METRICS_BEARER_TOKEN 后：缺/错令牌 401，正确令牌 200 暴露 Prometheus 文本指标，且 /api/admin/system 绝不泄露令牌值
+      const metricsToken = "v3-admin-metrics-secret-token-2026";
+      process.env.METRICS_BEARER_TOKEN = metricsToken;
+      resetServerEnvCache();
+      clearMemoryCache();
+
+      const unauthMetricsRes = await metricsGet(
+        createAdminRequest("/api/metrics")
+      );
+      expect(unauthMetricsRes.status).toBe(401);
+      expect(unauthMetricsRes.headers.get("www-authenticate")).toContain(
+        "Bearer"
+      );
+
+      const wrongMetricsRes = await metricsGet(
+        createAdminRequest("/api/metrics", {
+          authorization: "Bearer wrong-token",
+        })
+      );
+      expect(wrongMetricsRes.status).toBe(401);
+
+      const okMetricsRes = await metricsGet(
+        createAdminRequest("/api/metrics", {
+          authorization: `Bearer ${metricsToken}`,
+        })
+      );
+      expect(okMetricsRes.status).toBe(200);
+      expect(okMetricsRes.headers.get("content-type")).toContain("text/plain");
+      const metricsText = await okMetricsRes.text();
+      expect(metricsText).toContain("http_requests_total");
+      expect(metricsText).toContain("auth_events_total");
+
+      const sysEnabledRes = await systemGet(
+        createAdminRequest("/api/admin/system", {
+          cookieToken: superAdmin.token,
+        }),
+        undefined
+      );
+      expect(sysEnabledRes.status).toBe(200);
+      const sysEnabledText = await sysEnabledRes.text();
+      expect(sysEnabledText).not.toContain(metricsToken);
+      const sysEnabledJson = JSON.parse(sysEnabledText);
+      expect(sysEnabledJson.data.runtime.metricsEnabled).toBe(true);
+    } finally {
+      if (prevMetricsToken === undefined) {
+        delete process.env.METRICS_BEARER_TOKEN;
+      } else {
+        process.env.METRICS_BEARER_TOKEN = prevMetricsToken;
+      }
+      resetServerEnvCache();
+    }
+  });
 });
+
+async function adminAuditRepositoryRecordForTest(
+  adminId: string,
+  detail: string
+): Promise<void> {
+  await db.insert(adminAuditLogs).values({
+    id: uuidv7(),
+    adminId,
+    action: "user_profile_updated",
+    targetType: "user",
+    targetId: uuidv7(),
+    status: "success",
+    ipAddress: "10.97.0.1",
+    deviceLabel: "Test Runner",
+    detail,
+    createdAt: new Date(),
+  });
+}

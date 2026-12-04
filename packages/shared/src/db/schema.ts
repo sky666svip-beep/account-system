@@ -1,4 +1,5 @@
 import {
+  boolean,
   index,
   integer,
   pgTable,
@@ -17,6 +18,10 @@ import type {
   AuditEventStatus,
   AuditEventType,
   DeviceType,
+  OAuthProvider,
+  WebhookDeliveryStatus,
+  WebhookEndpointStatus,
+  WebhookEventType,
 } from "../types";
 
 /**
@@ -275,3 +280,135 @@ export type NewAdminSessionRecord = typeof adminSessions.$inferInsert;
 /** 管理员操作审计日志记录类型 */
 export type AdminAuditLogRecord = typeof adminAuditLogs.$inferSelect;
 export type NewAdminAuditLogRecord = typeof adminAuditLogs.$inferInsert;
+
+/**
+ * 第三方 OAuth 2.0 / OIDC 外部身份关联表（支持多提供商绑定与解绑，纯通用零业务字段）
+ * - 唯一索引 (provider, provider_account_id) 保证单外部账号仅绑定至唯一本地用户
+ * - 普通索引 (user_id) 支撑用户个人中心关联身份快速查询
+ */
+export const userIdentities = pgTable(
+  "user_identities",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: varchar("provider", { length: 32 })
+      .$type<OAuthProvider>()
+      .notNull(),
+    providerAccountId: varchar("provider_account_id", { length: 255 }).notNull(),
+    providerEmail: varchar("provider_email", { length: 255 }),
+    emailVerified: boolean("email_verified").notNull().default(false),
+    displayName: varchar("display_name", { length: 128 }).notNull().default(""),
+    avatarUrl: varchar("avatar_url", { length: 512 }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("user_identities_provider_account_uidx").on(
+      table.provider,
+      table.providerAccountId
+    ),
+    index("user_identities_user_idx").on(table.userId),
+  ]
+);
+
+/**
+ * Webhook 订阅端点配置表（密钥采用 AES-256-GCM 密文落库，仅保留脱敏前缀供展示）
+ * - 复合索引 (status, created_at) 支撑事件分发时快速检索活跃订阅端点
+ */
+export const webhookEndpoints = pgTable(
+  "webhook_endpoints",
+  {
+    id: uuid("id").primaryKey(),
+    name: varchar("name", { length: 100 }).notNull(),
+    url: varchar("url", { length: 512 }).notNull(),
+    secretEncrypted: text("secret_encrypted").notNull(),
+    secretPrefix: varchar("secret_prefix", { length: 24 }).notNull(),
+    events: text("events").notNull(),
+    status: varchar("status", { length: 16 })
+      .$type<WebhookEndpointStatus>()
+      .notNull()
+      .default("active"),
+    description: varchar("description", { length: 256 }).notNull().default(""),
+    timeoutMs: integer("timeout_ms").notNull().default(5000),
+    maxRetries: integer("max_retries").notNull().default(5),
+    createdBy: uuid("created_by").references(() => adminUsers.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("webhook_endpoints_status_idx").on(table.status, table.createdAt),
+  ]
+);
+
+/**
+ * Webhook 事件投递与重试队列表（承载全生命周期状态机：pending -> retrying -> delivered / dead_letter）
+ * - (endpoint_id, created_at) 支撑按端点倒序排查投递历史
+ * - (status, next_attempt_at) 支撑 Worker 队列扫描与 FOR UPDATE SKIP LOCKED 并发抢占
+ * - (created_at) 支撑定时分批清理超期终态投递记录
+ */
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    id: uuid("id").primaryKey(),
+    endpointId: uuid("endpoint_id")
+      .notNull()
+      .references(() => webhookEndpoints.id, { onDelete: "cascade" }),
+    eventId: uuid("event_id").notNull(),
+    eventType: varchar("event_type", { length: 64 })
+      .$type<WebhookEventType>()
+      .notNull(),
+    payload: text("payload").notNull(),
+    status: varchar("status", { length: 16 })
+      .$type<WebhookDeliveryStatus>()
+      .notNull()
+      .default("pending"),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(6),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    lastHttpStatus: integer("last_http_status"),
+    lastError: varchar("last_error", { length: 512 }).notNull().default(""),
+    lastDurationMs: integer("last_duration_ms"),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("webhook_deliveries_endpoint_time_idx").on(
+      table.endpointId,
+      table.createdAt
+    ),
+    index("webhook_deliveries_retry_queue_idx").on(
+      table.status,
+      table.nextAttemptAt
+    ),
+    index("webhook_deliveries_created_at_idx").on(table.createdAt),
+  ]
+);
+
+/** 第三方 OAuth / OIDC 身份关联记录类型 */
+export type UserIdentityRecord = typeof userIdentities.$inferSelect;
+export type NewUserIdentityRecord = typeof userIdentities.$inferInsert;
+
+/** Webhook 订阅端点记录类型 */
+export type WebhookEndpointRecord = typeof webhookEndpoints.$inferSelect;
+export type NewWebhookEndpointRecord = typeof webhookEndpoints.$inferInsert;
+
+/** Webhook 事件投递记录类型 */
+export type WebhookDeliveryRecord = typeof webhookDeliveries.$inferSelect;
+export type NewWebhookDeliveryRecord = typeof webhookDeliveries.$inferInsert;

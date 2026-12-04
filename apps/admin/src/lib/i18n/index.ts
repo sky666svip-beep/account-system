@@ -2,8 +2,10 @@ import type {
   AdminRole,
   AuditEventCategory,
   AuditEventType,
-  BuiltinAdminAuditAction,
-  BuiltinAdminAuditTargetType,
+  ExtendedAdminAuditAction,
+  ExtendedAdminAuditTargetType,
+  WebhookDeliveryStatus,
+  WebhookEventType,
 } from "@account-system/shared/types";
 import { formatMessage, resolveLocale } from "@account-system/shared/utils";
 import { TIMEZONE_OPTIONS } from "@account-system/shared/validations";
@@ -84,25 +86,77 @@ export function getLocalizedAuditCategoryLabel(
   return dict.auditLogs.categories[category] ?? category;
 }
 
-/** 获取后台管理员操作动作本地化名称（自定义扩展动作原样透传） */
+/** 获取后台管理员操作动作本地化名称（含 v3 新增 8 项，自定义扩展动作原样透传） */
 export function getLocalizedAdminActionLabel(
   action: string,
   locale: Locale
 ): string {
   const dict = DICTIONARIES[resolveLocale(locale)];
-  return dict.adminLogs.actions[action as BuiltinAdminAuditAction] ?? action;
+  return dict.adminLogs.actions[action as ExtendedAdminAuditAction] ?? action;
 }
 
-/** 获取后台操作目标类型本地化名称（自定义扩展实体原样透传） */
+/** 获取后台操作目标类型本地化名称（含 webhook，自定义扩展实体原样透传） */
 export function getLocalizedAdminTargetLabel(
   targetType: string,
   locale: Locale
 ): string {
   const dict = DICTIONARIES[resolveLocale(locale)];
   return (
-    dict.adminLogs.targetTypes[targetType as BuiltinAdminAuditTargetType] ??
+    dict.adminLogs.targetTypes[targetType as ExtendedAdminAuditTargetType] ??
     targetType
   );
+}
+
+/** 获取 Webhook 订阅事件本地化名称（通配符 "*" 映射为全部事件标签） */
+export function getLocalizedWebhookEventLabel(
+  eventType: string,
+  locale: Locale
+): string {
+  const dict = DICTIONARIES[resolveLocale(locale)];
+  if (eventType === "*") {
+    return dict.webhooks.allEventsBadge;
+  }
+  return dict.webhooks.events[eventType as WebhookEventType] ?? eventType;
+}
+
+/** 获取 Webhook 投递状态本地化名称 */
+export function getLocalizedWebhookDeliveryStatus(
+  status: WebhookDeliveryStatus,
+  locale: Locale
+): string {
+  const dict = DICTIONARIES[resolveLocale(locale)];
+  return dict.webhooks.deliveryStatuses[status] ?? status;
+}
+
+/** 英文模式下避免直接展示服务端中文投递错误片段 */
+export function getLocalizedDeliveryError(
+  rawError: string | null | undefined,
+  httpStatus: number | null | undefined,
+  locale: Locale
+): string | null {
+  const trimmed = rawError?.trim();
+  if (!trimmed) return null;
+  const resolved = resolveLocale(locale);
+  if (resolved === "en" && CJK_REGEX.test(trimmed)) {
+    if (typeof httpStatus === "number" && httpStatus > 0) {
+      return `HTTP ${httpStatus}`;
+    }
+    return DICTIONARIES.en.webhooks.deliveryErrorFallback;
+  }
+  return trimmed;
+}
+
+/** 获取外部 OAuth / OIDC 提供商本地化标签 */
+export function getLocalizedOAuthProviderLabel(
+  provider: string,
+  locale: Locale
+): string {
+  const dict = DICTIONARIES[resolveLocale(locale)];
+  const normalized = provider.toLowerCase();
+  if (normalized === "github") return dict.userDetail.providerLabels.github;
+  if (normalized === "google") return dict.userDetail.providerLabels.google;
+  if (normalized === "oidc") return dict.userDetail.providerLabels.oidc;
+  return provider.toUpperCase();
 }
 
 /** 英文模式下过滤服务端历史写入的纯中文 detail，杜绝界面中英混杂 */

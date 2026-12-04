@@ -1,6 +1,6 @@
 {
   "name": "account-system",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "packageManager": "pnpm@11.3.0",
   "engines": {
@@ -16,6 +16,8 @@
     "lint": "pnpm -r --if-present lint",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
+    "test:e2e": "playwright test",
+    "webhook:worker": "tsx packages/shared/src/webhooks/worker.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx packages/shared/src/db/migrate.ts",
     "db:push": "drizzle-kit push",
@@ -27,6 +29,7 @@
     "project:init": "node scripts/init-project.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/node": "^22.15.0",
     "dotenv": "^16.5.0",
     "drizzle-kit": "^0.31.11",

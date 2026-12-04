@@ -98,6 +98,9 @@ export const enDictionary: Dictionary = {
     backToLoginLink: "Back to Sign In",
     forgotSuccessToast:
       "Password reset. All previous devices have been signed out.",
+    oauthDivider: "Or continue with",
+    oauthContinueWith: "Continue with {provider}",
+    oauthSectionAria: "External identity providers",
     validation: {
       emailRequired: "Please enter your email address",
       emailInvalid: "Please enter a valid email address",
@@ -238,6 +241,36 @@ export const enDictionary: Dictionary = {
     submittingButton: "Updating...",
     changeSuccessToast:
       "Password updated: current device remains online, other devices signed out.",
+    setPasswordTitle: "Set Local Password",
+    setPasswordDesc:
+      "Your account was created with an external provider and has no local password yet. Verify an email code to set one and unlock email sign-in or unlinking.",
+    setPasswordSubmitButton: "Set Password",
+    setPasswordSuccessToast:
+      "Local password configured. You can now sign in with email and password.",
+    identitiesTitle: "Linked Accounts",
+    identitiesDesc:
+      "Connect external OAuth 2.0 / OIDC providers for quick sign-in. To prevent lockout, your last linked provider cannot be removed without a local password.",
+    identitiesCountLabel: "Connected",
+    identitiesPasswordStatusLabel: "Local Password",
+    identitiesPasswordSet: "Configured",
+    identitiesPasswordUnset: "Not set (OAuth only)",
+    identitiesEmpty: "No external accounts linked yet",
+    identitiesAvailableTitle: "Available Providers",
+    identitiesBindButton: "Connect",
+    identitiesBoundBadge: "Connected",
+    identitiesVerifiedEmailBadge: "Verified email",
+    identitiesLinkedAtLabel: "Linked",
+    identitiesUnlinkButton: "Unlink",
+    identitiesUnlinkingButton: "Unlinking...",
+    identitiesUnlinkConfirmTitle: "Unlink {provider} account?",
+    identitiesUnlinkConfirmDesc:
+      "You will no longer be able to sign in with this {provider} account. You can reconnect it at any time.",
+    identitiesUnlinkConfirmBtn: "Unlink Account",
+    identitiesLastAuthLockHint:
+      "This account has no local password and only one linked provider. Set a local password below before unlinking.",
+    identitiesUnlinkedToast: "External account unlinked safely",
+    identitiesLinkedToast: "{provider} account connected successfully",
+    loadIdentitiesError: "Failed to load linked external accounts",
     auditTitle: "Security Audit Logs",
     auditDesc:
       "Immutable log of authentication, password updates, profile edits, and session revocations.",
@@ -329,6 +362,34 @@ export const enDictionary: Dictionary = {
       LOGIN_UPDATE_FAILED: "Failed to update sign-in metadata. Please try again.",
       PASSWORD_CHANGE_FAILED: "Failed to update password. Please try again.",
       PASSWORD_RESET_FAILED: "Failed to reset password. Please try again.",
+      OAUTH_PROVIDER_DISABLED:
+        "This external sign-in provider is not enabled or configured.",
+      OAUTH_PROVIDER_MISCONFIGURED:
+        "External identity provider configuration is incomplete. Contact an administrator.",
+      OAUTH_DISCOVERY_FAILED:
+        "Unable to reach the OIDC discovery endpoint. Please try again later.",
+      OAUTH_ACCESS_DENIED: "External authorization was cancelled or denied.",
+      OAUTH_INVALID_STATE:
+        "Authorization session is invalid or expired. Please try again.",
+      OAUTH_NONCE_MISMATCH:
+        "Identity token nonce verification failed. Please sign in again.",
+      OAUTH_CODE_EXCHANGE_FAILED:
+        "Failed to verify authorization code with the external provider.",
+      OAUTH_PROFILE_FETCH_FAILED:
+        "Unable to retrieve profile information from the external provider.",
+      OAUTH_EMAIL_REQUIRED:
+        "The external account did not provide an email address. Make your email available or register with email first.",
+      OAUTH_EMAIL_UNVERIFIED:
+        "An account with this email already exists, but the external provider did not verify email ownership. Sign in normally and link it from Security Center.",
+      OAUTH_CALLBACK_FAILED:
+        "Failed to complete external sign-in callback. Please try again.",
+      IDENTITY_ALREADY_LINKED:
+        "This external account is already linked to another user.",
+      IDENTITY_NOT_FOUND: "Linked external account not found.",
+      CANNOT_UNLINK_LAST_AUTH_METHOD:
+        "Cannot unlink your only sign-in method. Set a local password or link another provider first.",
+      INVALID_CURSOR: "Pagination cursor is invalid or expired. Please refresh.",
+      METRICS_DISABLED: "Metrics endpoint is not enabled.",
     },
   },
 };

@@ -6,7 +6,8 @@ import path from "node:path";
 const HELP_TEXT = `用法：pnpm project:init -- [选项]
 
 一键为下游衍生项目生成同机零冲突的双端（门户 + 管理后台）隔离环境变量配置：
-自动生成独立 48 字节高熵 JWT 密钥对（JWT_SECRET / ADMIN_JWT_SECRET）、随机数据库密码与初始超管密码，
+自动生成独立 48 字节高熵 JWT 密钥对（JWT_SECRET / ADMIN_JWT_SECRET）、随机 32 字节 Webhook 加密密钥
+（WEBHOOK_ENCRYPTION_KEY）、随机 32 字节指标拉取令牌（METRICS_BEARER_TOKEN）、随机数据库密码与初始超管密码，
 并基于 --prefix 自动衍生 COMPOSE_PROJECT_NAME、默认库名与双端语言 Cookie 名。
 
 门户选项：
@@ -287,10 +288,19 @@ function generateIndependentSecrets() {
   while (adminJwtSecret === jwtSecret) {
     adminJwtSecret = randomBytes(48).toString("hex");
   }
+  const webhookEncryptionKey = randomBytes(32).toString("hex");
+  const metricsBearerToken = randomBytes(32).toString("hex");
   const dbPassword = randomBytes(24).toString("hex");
   // 生成满足强密码规则（大小写 + 数字 + 长度 >= 8）的随机初始超管密码
   const adminInitPassword = `Aa1-${randomBytes(12).toString("base64url")}`;
-  return { jwtSecret, adminJwtSecret, dbPassword, adminInitPassword };
+  return {
+    jwtSecret,
+    adminJwtSecret,
+    webhookEncryptionKey,
+    metricsBearerToken,
+    dbPassword,
+    adminInitPassword,
+  };
 }
 
 function renderEnvContent(options, secrets) {
@@ -324,6 +334,7 @@ function renderEnvContent(options, secrets) {
     `NEXT_PUBLIC_APP_TAGLINE="${sanitizeEnvValue(options.tagline)}"`,
     `NEXT_PUBLIC_APP_TAGLINE_EN="${sanitizeEnvValue(options.taglineEn)}"`,
     `NEXT_PUBLIC_LOCALE_COOKIE_NAME="${sanitizeEnvValue(options.localeCookie)}"`,
+    `APP_BASE_URL=""`,
     `SESSION_COOKIE_NAME="${sanitizeEnvValue(options.cookie)}"`,
     `JWT_SECRET="${secrets.jwtSecret}"`,
     `JWT_EXPIRES_IN="24h"`,
@@ -370,6 +381,30 @@ function renderEnvContent(options, secrets) {
     `SMTP_FROM=""`,
     `EXTRA_ALLOWED_EMAIL_DOMAINS=""`,
     ``,
+    `# --- 6. OAuth 2.0 / OIDC 按需第三方登录配置（全空时不启用、零 UI 展示） ---`,
+    `OAUTH_GITHUB_CLIENT_ID=""`,
+    `OAUTH_GITHUB_CLIENT_SECRET=""`,
+    `OAUTH_GOOGLE_CLIENT_ID=""`,
+    `OAUTH_GOOGLE_CLIENT_SECRET=""`,
+    `OAUTH_OIDC_ISSUER=""`,
+    `OAUTH_OIDC_CLIENT_ID=""`,
+    `OAUTH_OIDC_CLIENT_SECRET=""`,
+    `OAUTH_OIDC_NAME=""`,
+    `OAUTH_OIDC_CODE="oidc"`,
+    `OAUTH_OIDC_AUTHORIZATION_ENDPOINT=""`,
+    `OAUTH_OIDC_TOKEN_ENDPOINT=""`,
+    `OAUTH_OIDC_USERINFO_ENDPOINT=""`,
+    ``,
+    `# --- 7. Webhook 事件分发加密、SSRF 策略与 Worker 配置 ---`,
+    `WEBHOOK_ENCRYPTION_KEY="${secrets.webhookEncryptionKey}"`,
+    `WEBHOOK_ALLOW_PRIVATE_URLS="false"`,
+    `WEBHOOK_DELIVERY_RETENTION_DAYS="30"`,
+    `WEBHOOK_WORKER_INTERVAL_MS="10000"`,
+    `WEBHOOK_WORKER_BATCH_SIZE="50"`,
+    ``,
+    `# --- 8. 云原生可观测性与 Prometheus 指标保护 ---`,
+    `METRICS_BEARER_TOKEN="${secrets.metricsBearerToken}"`,
+    ``,
   ];
   return lines.join("\n");
 }
@@ -408,7 +443,7 @@ function main() {
       `  后台隔离：adminCookie=${options.adminCookie}, adminLocaleCookie=${options.adminLocaleCookie}\n` +
       `  初始超管：${options.adminEmail.trim().toLowerCase()}（已自动生成随机强密码写入配置文件）\n` +
       `  共享前缀：prefix=${options.prefix}\n` +
-      `  独立密钥：已自动生成两份独立 48 字节高熵 JWT 密钥与独立随机数据库密码\n`
+      `  独立密钥：已自动生成双独立 48 字节高熵 JWT 密钥、32 字节 Webhook 加密密钥、32 字节 Metrics 令牌与随机数据库密码\n`
   );
 }
 

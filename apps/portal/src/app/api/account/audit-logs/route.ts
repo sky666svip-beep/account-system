@@ -13,6 +13,7 @@ export const GET = createAuthApiHandler(
       limit: searchParams.get("limit"),
       offset: searchParams.get("offset"),
       category: searchParams.get("category"),
+      cursor: searchParams.get("cursor"),
     });
 
     return apiSuccess<AuditLogListResult>(result, { status: 200, requestId });

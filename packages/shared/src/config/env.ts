@@ -59,6 +59,19 @@ function parseAllowedOrigins(rawValue: string | undefined): readonly string[] {
 }
 
 const serverEnvSchema = z.object({
+  APP_BASE_URL: z
+    .string()
+    .trim()
+    .refine((raw) => {
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }, "APP_BASE_URL 必须为合法的 http:// 或 https:// 地址")
+    .transform((raw) => raw.replace(/\/+$/, ""))
+    .optional(),
   SESSION_COOKIE_NAME: z
     .string()
     .trim()
@@ -107,6 +120,14 @@ const serverEnvSchema = z.object({
     .min(1)
     .max(3650)
     .default(365),
+  WEBHOOK_ALLOW_PRIVATE_URLS: z.boolean().default(false),
+  WEBHOOK_DELIVERY_RETENTION_DAYS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(3650)
+    .default(30),
+  METRICS_BEARER_TOKEN: z.string().trim().min(1).optional(),
 });
 
 export type ServerEnv = Readonly<z.infer<typeof serverEnvSchema>>;
@@ -120,6 +141,7 @@ let cachedEnv: EnvCacheState | null = null;
 
 function computeEnvFingerprint(envSource: NodeJS.ProcessEnv): string {
   return [
+    envSource.APP_BASE_URL ?? "",
     envSource.SESSION_COOKIE_NAME ?? "",
     envSource.ADMIN_SESSION_COOKIE_NAME ?? "",
     envSource.JWT_EXPIRES_IN ?? "",
@@ -133,6 +155,9 @@ function computeEnvFingerprint(envSource: NodeJS.ProcessEnv): string {
     envSource.SESSION_RETENTION_DAYS ?? "",
     envSource.AUDIT_LOG_RETENTION_DAYS ?? "",
     envSource.ADMIN_AUDIT_LOG_RETENTION_DAYS ?? "",
+    envSource.WEBHOOK_ALLOW_PRIVATE_URLS ?? "",
+    envSource.WEBHOOK_DELIVERY_RETENTION_DAYS ?? "",
+    envSource.METRICS_BEARER_TOKEN ?? "",
   ].join("|");
 }
 
@@ -143,6 +168,7 @@ function emptyToUndefined(value: string | undefined): string | undefined {
 
 function buildServerEnvInput(envSource: NodeJS.ProcessEnv) {
   return {
+    APP_BASE_URL: emptyToUndefined(envSource.APP_BASE_URL),
     SESSION_COOKIE_NAME: emptyToUndefined(envSource.SESSION_COOKIE_NAME),
     ADMIN_SESSION_COOKIE_NAME: emptyToUndefined(
       envSource.ADMIN_SESSION_COOKIE_NAME
@@ -164,6 +190,14 @@ function buildServerEnvInput(envSource: NodeJS.ProcessEnv) {
     ADMIN_AUDIT_LOG_RETENTION_DAYS: emptyToUndefined(
       envSource.ADMIN_AUDIT_LOG_RETENTION_DAYS
     ),
+    WEBHOOK_ALLOW_PRIVATE_URLS: parseBooleanEnv(
+      envSource.WEBHOOK_ALLOW_PRIVATE_URLS,
+      false
+    ),
+    WEBHOOK_DELIVERY_RETENTION_DAYS: emptyToUndefined(
+      envSource.WEBHOOK_DELIVERY_RETENTION_DAYS
+    ),
+    METRICS_BEARER_TOKEN: emptyToUndefined(envSource.METRICS_BEARER_TOKEN),
   };
 }
 

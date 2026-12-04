@@ -16,6 +16,7 @@ import { registerSchema, sendCodeSchema } from "@account-system/shared/validatio
 import { sanitizeRedirectPath } from "@account-system/shared/validations";
 import type { ApiResponse, RegisterResult, SendCodeResult } from "@account-system/shared/types";
 import { AuthShell } from "@/components/auth/AuthShell";
+import { OAuthProvidersSection } from "@/components/auth/OAuthProvidersSection";
 import { PasswordInput } from "@/components/auth/PasswordInput";
 import { PasswordStrengthMeter } from "@/components/auth/PasswordStrengthMeter";
 import {
@@ -59,6 +60,7 @@ function RegisterPageContent() {
     () => sanitizeRedirectPath(searchParams.get("next")),
     [searchParams]
   );
+  const rawOAuthError = searchParams.get("oauth_error");
   const loginHref =
     redirectTarget !== "/dashboard"
       ? `/login?next=${encodeURIComponent(redirectTarget)}`
@@ -74,7 +76,15 @@ function RegisterPageContent() {
   const [fieldErrors, setFieldErrors] = React.useState<RegisterFieldErrors>({});
   const [hasSubmitted, setHasSubmitted] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
+  const [dismissedOAuthError, setDismissedOAuthError] = React.useState(false);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
+
+  const oauthErrorMessage = React.useMemo(() => {
+    if (!rawOAuthError || dismissedOAuthError) return null;
+    return getLocalizedApiError(rawOAuthError, "", locale);
+  }, [rawOAuthError, dismissedOAuthError, locale]);
+
+  const activeErrorMessage = formError ?? oauthErrorMessage;
 
   React.useEffect(() => {
     setFieldErrors({});
@@ -107,6 +117,7 @@ function RegisterPageContent() {
     const nextValues = { ...values, [key]: nextValue };
     setValues(nextValues);
     setFormError(null);
+    setDismissedOAuthError(true);
 
     if (hasSubmitted || fieldErrors[key]) {
       const nextErrors = extractErrors(nextValues);
@@ -281,13 +292,13 @@ function RegisterPageContent() {
       subtitle={t.auth.registerSubtitle}
       maxWidthClass="max-w-[460px]"
     >
-      {formError ? (
+      {activeErrorMessage ? (
         <div
           role="alert"
           className="mt-5 flex items-start gap-2.5 rounded-md border border-danger-border bg-danger-soft px-3.5 py-2.5 text-xs leading-relaxed text-danger-text"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{formError}</span>
+          <span>{activeErrorMessage}</span>
         </div>
       ) : null}
 
@@ -482,6 +493,11 @@ function RegisterPageContent() {
           </Button>
         </div>
       </form>
+
+      <OAuthProvidersSection
+        redirectTarget={redirectTarget}
+        disabled={isSubmitting}
+      />
 
       <p className="mt-5 text-center text-xs text-ink-secondary">
         {t.auth.hasAccountPrompt}{" "}

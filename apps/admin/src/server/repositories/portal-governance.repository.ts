@@ -28,11 +28,15 @@ import {
   adminSessions,
   adminUsers,
   securityAuditLogs,
+  userIdentities,
   users,
   userSessions,
+  webhookDeliveries,
+  webhookEndpoints,
   type UserSessionRecord,
 } from "@account-system/shared/db/schema";
 import { logger } from "@account-system/shared/http";
+import { encodeKeysetCursor } from "@account-system/shared/pagination";
 import type {
   AccountProfile,
   AccountStatus,
@@ -47,6 +51,7 @@ import type {
   AuditEventStatus,
   AuditEventType,
   AuditLogItem,
+  UserIdentityItem,
 } from "@account-system/shared/types";
 import { calculateProfileCompleteness } from "@account-system/shared/utils";
 import {
@@ -58,6 +63,12 @@ import {
   type AdminUserListQueryInput,
 } from "@account-system/shared/validations";
 import type { AdminDbExecutor } from "@/server/repositories/admin-user.repository";
+import {
+  buildSortableKeysetCondition,
+  buildTimestampDescKeysetCondition,
+  decodeTimestampDescCursor,
+  encodeTimestampDescCursor,
+} from "@/server/repositories/keyset-helper";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,6 +80,9 @@ const CORE_TABLE_NAMES = [
   "admin_users",
   "admin_sessions",
   "admin_audit_logs",
+  "user_identities",
+  "webhook_endpoints",
+  "webhook_deliveries",
 ] as const;
 
 const SAFE_USER_COLUMNS = {
@@ -118,6 +132,16 @@ export interface RevokedPortalSessionMeta {
   id: string;
   remainingSeconds: number;
 }
+
+export interface RevokedPortalSessionWithUserMeta
+  extends RevokedPortalSessionMeta {
+  userId: string;
+}
+
+export type GlobalSecurityLogFilter = Pick<
+  AdminSecurityLogQueryInput,
+  "search" | "userId" | "category" | "eventType" | "status"
+>;
 
 export type PortalUserWithVersion = AccountProfile & { sessionVersion: number };
 
@@ -260,22 +284,92 @@ export async function invalidatePortalProfileCache(
 
 function buildOrderByClause(query: AdminUserListQueryInput): SQL[] {
   const isAsc = query.sortOrder === "asc";
+  const idTieBreaker = isAsc ? asc(users.id) : desc(users.id);
   if (query.sortBy === "loginCount") {
     return [
       isAsc ? asc(users.loginCount) : desc(users.loginCount),
-      desc(users.createdAt),
+      idTieBreaker,
     ];
   }
   if (query.sortBy === "lastLoginAt") {
-    // 无论升序还是降序，未登录过的 NULL 值统一排在末尾
+    // 无论升序还是降序，未登录过的 NULL 值统一排在末尾，并以 id 构成严格全序
     return [
       isAsc
         ? sql`${users.lastLoginAt} ASC NULLS LAST`
         : sql`${users.lastLoginAt} DESC NULLS LAST`,
-      desc(users.createdAt),
+      idTieBreaker,
     ];
   }
-  return [isAsc ? asc(users.createdAt) : desc(users.createdAt)];
+  return [isAsc ? asc(users.createdAt) : desc(users.createdAt), idTieBreaker];
+}
+
+function encodeUserCursor(
+  row: SafeUserRow,
+  sortBy: AdminUserListQueryInput["sortBy"],
+  sortOrder: AdminUserListQueryInput["sortOrder"]
+): string {
+  const value =
+    sortBy === "loginCount"
+      ? row.loginCount
+      : sortBy === "lastLoginAt"
+        ? row.lastLoginAt
+        : row.createdAt;
+  return encodeKeysetCursor({
+    sortBy,
+    sortOrder,
+    value,
+    id: row.id,
+  });
+}
+
+function buildGlobalSecurityLogConditions(filter: GlobalSecurityLogFilter): {
+  conditions: SQL[];
+  needsUserJoinForCount: boolean;
+} {
+  const conditions: SQL[] = [];
+  let needsUserJoinForCount = false;
+
+  if (filter.userId) {
+    conditions.push(eq(securityAuditLogs.userId, filter.userId));
+  }
+  if (filter.eventType) {
+    conditions.push(eq(securityAuditLogs.eventType, filter.eventType));
+  } else if (filter.category !== "all") {
+    conditions.push(
+      inArray(
+        securityAuditLogs.eventType,
+        AUDIT_CATEGORY_EVENTS[filter.category]
+      )
+    );
+  }
+  if (filter.status !== "all") {
+    conditions.push(eq(securityAuditLogs.status, filter.status));
+  }
+  if (filter.search) {
+    const keyword = filter.search.trim();
+    if (UUID_PATTERN.test(keyword)) {
+      // 命中 UUID 直接走精确等值查询，命中 user_id 或主键索引且无需联查 users
+      conditions.push(
+        or(
+          eq(securityAuditLogs.userId, keyword),
+          eq(securityAuditLogs.id, keyword)
+        )!
+      );
+    } else {
+      needsUserJoinForCount = true;
+      const pattern = `%${escapeLikePattern(keyword)}%`;
+      conditions.push(
+        or(
+          ilike(users.email, pattern),
+          ilike(users.displayName, pattern),
+          ilike(securityAuditLogs.ipAddress, pattern),
+          ilike(securityAuditLogs.detail, pattern)
+        )!
+      );
+    }
+  }
+
+  return { conditions, needsUserJoinForCount };
 }
 
 function formatUtcDateKey(date: Date): string {
@@ -306,23 +400,46 @@ export const portalGovernanceRepository = {
       }
     }
 
-    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const filterWhereClause =
+      conditions.length > 0 ? and(...conditions) : undefined;
+    const dataConditions = [...conditions];
+    const hasCursor = Boolean(query.cursor);
 
-    const [countResult, rows] = await Promise.all([
+    if (query.cursor) {
+      dataConditions.push(
+        buildSortableKeysetCondition({
+          rawCursor: query.cursor,
+          sortBy: query.sortBy,
+          sortOrder: query.sortOrder,
+          createdAtColumn: users.createdAt,
+          lastLoginAtColumn: users.lastLoginAt,
+          loginCountColumn: users.loginCount,
+          idColumn: users.id,
+        })
+      );
+    }
+
+    const dataWhereClause =
+      dataConditions.length > 0 ? and(...dataConditions) : undefined;
+
+    const baseDataQuery = db
+      .select(SAFE_USER_COLUMNS)
+      .from(users)
+      .where(dataWhereClause)
+      .orderBy(...buildOrderByClause(query))
+      .limit(query.limit + 1);
+
+    const [countResult, fetchedRows] = await Promise.all([
       db
         .select({ count: sql<number>`count(*)::int` })
         .from(users)
-        .where(whereClause),
-      db
-        .select(SAFE_USER_COLUMNS)
-        .from(users)
-        .where(whereClause)
-        .orderBy(...buildOrderByClause(query))
-        .limit(query.limit)
-        .offset(query.offset),
+        .where(filterWhereClause),
+      hasCursor ? baseDataQuery : baseDataQuery.offset(query.offset),
     ]);
 
     const total = Number(countResult[0]?.count ?? 0);
+    const hasMore = fetchedRows.length > query.limit;
+    const rows = hasMore ? fetchedRows.slice(0, query.limit) : fetchedRows;
     const activeCountMap = new Map<string, number>();
 
     if (rows.length > 0) {
@@ -352,12 +469,19 @@ export const portalGovernanceRepository = {
       toUserListItem(row, activeCountMap.get(row.id) ?? 0)
     );
 
+    const lastRow = rows[rows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeUserCursor(lastRow, query.sortBy, query.sortOrder)
+        : null;
+
     return {
       users: list,
       total,
       limit: query.limit,
-      offset: query.offset,
-      hasMore: query.offset + list.length < total,
+      offset: hasCursor ? 0 : query.offset,
+      hasMore,
+      nextCursor,
     };
   },
 
@@ -418,7 +542,7 @@ export const portalGovernanceRepository = {
     return row ? toPortalUserWithVersion(row) : null;
   },
 
-  /** 查询门户用户完整详情（资料 + 活跃会话 + 最近 20 条安全审计日志） */
+  /** 查询门户用户完整详情（资料 + 活跃会话 + 最近 20 条安全审计日志 + 外部绑定身份） */
   async findPortalUserDetail(userId: string): Promise<AdminUserDetail | null> {
     await ensureDatabaseReady();
 
@@ -433,7 +557,7 @@ export const portalGovernanceRepository = {
     }
 
     const now = new Date();
-    const [sessionRows, auditRows] = await Promise.all([
+    const [sessionRows, auditRows, identityRows] = await Promise.all([
       db
         .select()
         .from(userSessions)
@@ -451,6 +575,11 @@ export const portalGovernanceRepository = {
         .where(eq(securityAuditLogs.userId, userId))
         .orderBy(desc(securityAuditLogs.createdAt), desc(securityAuditLogs.id))
         .limit(20),
+      db
+        .select()
+        .from(userIdentities)
+        .where(eq(userIdentities.userId, userId))
+        .orderBy(desc(userIdentities.createdAt), desc(userIdentities.id)),
     ]);
 
     const activeSessions: ActiveSessionItem[] = sessionRows.map((row) => ({
@@ -475,11 +604,168 @@ export const portalGovernanceRepository = {
       createdAt: row.createdAt.toISOString(),
     }));
 
+    const linkedIdentities: UserIdentityItem[] = identityRows.map((row) => ({
+      id: row.id,
+      provider: row.provider,
+      providerAccountId: row.providerAccountId,
+      providerEmail: row.providerEmail,
+      emailVerified: row.emailVerified,
+      displayName: row.displayName,
+      avatarUrl: row.avatarUrl,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    }));
+
     return {
       user: toPortalUserWithVersion(userRow),
       activeSessions,
       recentAuditLogs,
+      linkedIdentities,
     };
+  },
+
+  /** 批量按主键查询门户用户安全基础行（支持事务内执行） */
+  async findPortalUsersByIds(
+    userIds: readonly string[],
+    executor: AdminDbExecutor = db
+  ): Promise<PortalUserWithVersion[]> {
+    if (userIds.length === 0) {
+      return [];
+    }
+    if (executor === db) {
+      await ensureDatabaseReady();
+    }
+    const rows = await executor
+      .select(SAFE_USER_COLUMNS)
+      .from(users)
+      .where(inArray(users.id, [...userIds]));
+    return rows.map(toPortalUserWithVersion);
+  },
+
+  /** 批量更新门户用户状态（禁用时原子递增 session_version，支持事务内执行） */
+  async batchUpdatePortalUsersStatus(
+    userIds: readonly string[],
+    status: AccountStatus,
+    executor: AdminDbExecutor = db
+  ): Promise<PortalUserWithVersion[]> {
+    if (userIds.length === 0) {
+      return [];
+    }
+    if (executor === db) {
+      await ensureDatabaseReady();
+    }
+    const now = new Date();
+    const updateSet =
+      status === "disabled"
+        ? {
+            status,
+            sessionVersion: sql`${users.sessionVersion} + 1`,
+            updatedAt: now,
+          }
+        : {
+            status,
+            updatedAt: now,
+          };
+
+    const updatedRows = await executor
+      .update(users)
+      .set(updateSet)
+      .where(inArray(users.id, [...userIds]))
+      .returning(SAFE_USER_COLUMNS);
+
+    return updatedRows.map(toPortalUserWithVersion);
+  },
+
+  /** 批量原子递增门户用户 session_version（支持事务内执行） */
+  async batchBumpPortalUsersSessionVersion(
+    userIds: readonly string[],
+    executor: AdminDbExecutor = db
+  ): Promise<PortalUserWithVersion[]> {
+    if (userIds.length === 0) {
+      return [];
+    }
+    if (executor === db) {
+      await ensureDatabaseReady();
+    }
+    const now = new Date();
+    const updatedRows = await executor
+      .update(users)
+      .set({
+        sessionVersion: sql`${users.sessionVersion} + 1`,
+        updatedAt: now,
+      })
+      .where(inArray(users.id, [...userIds]))
+      .returning(SAFE_USER_COLUMNS);
+
+    return updatedRows.map(toPortalUserWithVersion);
+  },
+
+  /** 批量吊销多名门户用户的全部活跃会话（支持事务内执行） */
+  async batchRevokeAllPortalUsersSessions(
+    userIds: readonly string[],
+    executor: AdminDbExecutor = db
+  ): Promise<RevokedPortalSessionWithUserMeta[]> {
+    if (userIds.length === 0) {
+      return [];
+    }
+    if (executor === db) {
+      await ensureDatabaseReady();
+    }
+    const now = new Date();
+    const rows = await executor
+      .update(userSessions)
+      .set({ revokedAt: now })
+      .where(
+        and(
+          inArray(userSessions.userId, [...userIds]),
+          isNull(userSessions.revokedAt),
+          gt(userSessions.expiresAt, now)
+        )
+      )
+      .returning({
+        id: userSessions.id,
+        userId: userSessions.userId,
+        expiresAt: userSessions.expiresAt,
+      });
+
+    return rows.map((row) => ({
+      id: row.id,
+      userId: row.userId,
+      remainingSeconds: computeRemainingSeconds(row.expiresAt),
+    }));
+  },
+
+  /** 批量向 C 端安全审计表写入双侧留痕记录 */
+  async recordPortalSecurityAuditLogsBatch(
+    entries: ReadonlyArray<{
+      userId: string;
+      eventType: AuditEventType;
+      status: AuditEventStatus;
+      ipAddress?: string;
+      userAgent?: string | null;
+      detail: string;
+    }>
+  ): Promise<void> {
+    if (entries.length === 0) {
+      return;
+    }
+    await ensureDatabaseReady();
+    const now = new Date();
+    await db.insert(securityAuditLogs).values(
+      entries.map((entry) => {
+        const { deviceLabel } = parseUserAgent(entry.userAgent);
+        return {
+          id: uuidv7(),
+          userId: entry.userId,
+          eventType: entry.eventType,
+          status: entry.status,
+          ipAddress: truncate(entry.ipAddress?.trim() || "127.0.0.1", 64),
+          deviceLabel: truncate(deviceLabel, 128),
+          detail: truncate(entry.detail.trim(), 256),
+          createdAt: now,
+        };
+      })
+    );
   },
 
   /** 后台编辑门户用户资料（支持事务内执行；缓存失效由调用方事务提交后统一执行） */
@@ -720,91 +1006,123 @@ export const portalGovernanceRepository = {
     return rows.map(mapGlobalSecurityLogRow);
   },
 
-  /** 全站用户安全审计日志分页检索（UUID 精确短路 + 无搜索时 COUNT 去除无用 LEFT JOIN） */
+  /** 全站用户安全审计日志分页检索（支持 Keyset 游标分页、UUID 精确短路与无搜索去 LEFT JOIN COUNT） */
   async listGlobalSecurityAuditLogs(
     query: AdminSecurityLogQueryInput
   ): Promise<AdminGlobalSecurityLogListResult> {
     await ensureDatabaseReady();
 
-    const conditions: SQL[] = [];
-    let needsUserJoinForCount = false;
+    const { conditions, needsUserJoinForCount } =
+      buildGlobalSecurityLogConditions(query);
+    const filterWhereClause =
+      conditions.length > 0 ? and(...conditions) : undefined;
+    const dataConditions = [...conditions];
+    const hasCursor = Boolean(query.cursor);
 
-    if (query.userId) {
-      conditions.push(eq(securityAuditLogs.userId, query.userId));
-    }
-    if (query.eventType) {
-      conditions.push(eq(securityAuditLogs.eventType, query.eventType));
-    } else if (query.category !== "all") {
-      conditions.push(
-        inArray(
-          securityAuditLogs.eventType,
-          AUDIT_CATEGORY_EVENTS[query.category]
+    if (query.cursor) {
+      const decodedCursor = decodeTimestampDescCursor(query.cursor);
+      dataConditions.push(
+        buildTimestampDescKeysetCondition(
+          securityAuditLogs.createdAt,
+          securityAuditLogs.id,
+          decodedCursor
         )
       );
     }
-    if (query.status !== "all") {
-      conditions.push(eq(securityAuditLogs.status, query.status));
-    }
-    if (query.search) {
-      const keyword = query.search.trim();
-      if (UUID_PATTERN.test(keyword)) {
-        // 命中 UUID 直接走精确等值查询，命中 user_id 或主键索引且无需联查 users
-        conditions.push(
-          or(
-            eq(securityAuditLogs.userId, keyword),
-            eq(securityAuditLogs.id, keyword)
-          )!
-        );
-      } else {
-        needsUserJoinForCount = true;
-        const pattern = `%${escapeLikePattern(keyword)}%`;
-        conditions.push(
-          or(
-            ilike(users.email, pattern),
-            ilike(users.displayName, pattern),
-            ilike(securityAuditLogs.ipAddress, pattern),
-            ilike(securityAuditLogs.detail, pattern)
-          )!
-        );
-      }
-    }
 
-    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const dataWhereClause =
+      dataConditions.length > 0 ? and(...dataConditions) : undefined;
 
     const countQuery = needsUserJoinForCount
       ? db
           .select({ count: sql<number>`count(*)::int` })
           .from(securityAuditLogs)
           .leftJoin(users, eq(securityAuditLogs.userId, users.id))
-          .where(whereClause)
+          .where(filterWhereClause)
       : db
           .select({ count: sql<number>`count(*)::int` })
           .from(securityAuditLogs)
-          .where(whereClause);
+          .where(filterWhereClause);
 
-    const [countResult, rows] = await Promise.all([
+    const baseDataQuery = db
+      .select(GLOBAL_SECURITY_LOG_SELECT)
+      .from(securityAuditLogs)
+      .leftJoin(users, eq(securityAuditLogs.userId, users.id))
+      .where(dataWhereClause)
+      .orderBy(desc(securityAuditLogs.createdAt), desc(securityAuditLogs.id))
+      .limit(query.limit + 1);
+
+    const [countResult, fetchedRows] = await Promise.all([
       countQuery,
-      db
-        .select(GLOBAL_SECURITY_LOG_SELECT)
-        .from(securityAuditLogs)
-        .leftJoin(users, eq(securityAuditLogs.userId, users.id))
-        .where(whereClause)
-        .orderBy(desc(securityAuditLogs.createdAt), desc(securityAuditLogs.id))
-        .limit(query.limit)
-        .offset(query.offset),
+      hasCursor ? baseDataQuery : baseDataQuery.offset(query.offset),
     ]);
 
     const total = Number(countResult[0]?.count ?? 0);
+    const hasMore = fetchedRows.length > query.limit;
+    const rows = hasMore ? fetchedRows.slice(0, query.limit) : fetchedRows;
     const logs: AdminGlobalSecurityLogItem[] = rows.map(
       mapGlobalSecurityLogRow
     );
+    const lastRow = rows[rows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeTimestampDescCursor(lastRow.createdAt, lastRow.id)
+        : null;
 
     return {
       logs,
       total,
       limit: query.limit,
-      offset: query.offset,
-      hasMore: query.offset + logs.length < total,
+      offset: hasCursor ? 0 : query.offset,
+      hasMore,
+      nextCursor,
+    };
+  },
+
+  /** 按游标分批读取全站安全审计日志（无 COUNT(*)，专供流式导出） */
+  async listGlobalSecurityAuditLogsBatch(params: {
+    filter: GlobalSecurityLogFilter;
+    cursor: string | null;
+    limit: number;
+  }): Promise<{
+    rows: AdminGlobalSecurityLogItem[];
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
+    await ensureDatabaseReady();
+
+    const { conditions } = buildGlobalSecurityLogConditions(params.filter);
+    if (params.cursor) {
+      const decodedCursor = decodeTimestampDescCursor(params.cursor);
+      conditions.push(
+        buildTimestampDescKeysetCondition(
+          securityAuditLogs.createdAt,
+          securityAuditLogs.id,
+          decodedCursor
+        )
+      );
+    }
+
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const fetchedRows = await db
+      .select(GLOBAL_SECURITY_LOG_SELECT)
+      .from(securityAuditLogs)
+      .leftJoin(users, eq(securityAuditLogs.userId, users.id))
+      .where(whereClause)
+      .orderBy(desc(securityAuditLogs.createdAt), desc(securityAuditLogs.id))
+      .limit(params.limit + 1);
+
+    const hasMore = fetchedRows.length > params.limit;
+    const pageRows = hasMore ? fetchedRows.slice(0, params.limit) : fetchedRows;
+    const lastRow = pageRows[pageRows.length - 1];
+
+    return {
+      rows: pageRows.map(mapGlobalSecurityLogRow),
+      hasMore,
+      nextCursor:
+        hasMore && lastRow
+          ? encodeTimestampDescCursor(lastRow.createdAt, lastRow.id)
+          : null,
     };
   },
 
@@ -964,9 +1282,9 @@ export const portalGovernanceRepository = {
   },
 
   /**
-   * 统计 6 张核心数据表体量与活跃会话数：
+   * 统计 9 张核心数据表体量、活跃会话数与 Webhook 死信积压数：
    * - PostgreSQL 模式下全表体量优先读 pg_class.reltuples（<=0 或 PGlite 模式自动回退精确 COUNT(*)）
-   * - 活跃会话数走 (revoked_at, expires_at) 全局复合索引实时统计
+   * - 活跃会话数与死信投递数走对应复合索引实时统计
    */
   async getTableStats(): Promise<AdminTableStats> {
     await ensureDatabaseReady();
@@ -994,6 +1312,10 @@ export const portalGovernanceRepository = {
       adminSessionsCount,
       activeAdminSessionsRow,
       adminAuditLogsCount,
+      userIdentitiesCount,
+      webhookEndpointsCount,
+      webhookDeliveriesCount,
+      deadLetterWebhookDeliveriesRow,
     ] = await Promise.all([
       resolveTableTotal("users", () =>
         db.select({ count: sql<number>`count(*)::int` }).from(users)
@@ -1033,6 +1355,21 @@ export const portalGovernanceRepository = {
       resolveTableTotal("admin_audit_logs", () =>
         db.select({ count: sql<number>`count(*)::int` }).from(adminAuditLogs)
       ),
+      resolveTableTotal("user_identities", () =>
+        db.select({ count: sql<number>`count(*)::int` }).from(userIdentities)
+      ),
+      resolveTableTotal("webhook_endpoints", () =>
+        db.select({ count: sql<number>`count(*)::int` }).from(webhookEndpoints)
+      ),
+      resolveTableTotal("webhook_deliveries", () =>
+        db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(webhookDeliveries)
+      ),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.status, "dead_letter")),
     ]);
 
     return {
@@ -1044,6 +1381,12 @@ export const portalGovernanceRepository = {
       adminSessions: adminSessionsCount,
       activeAdminSessions: Number(activeAdminSessionsRow[0]?.count ?? 0),
       adminAuditLogs: adminAuditLogsCount,
+      userIdentities: userIdentitiesCount,
+      webhookEndpoints: webhookEndpointsCount,
+      webhookDeliveries: webhookDeliveriesCount,
+      deadLetterWebhookDeliveries: Number(
+        deadLetterWebhookDeliveriesRow[0]?.count ?? 0
+      ),
     };
   },
 };

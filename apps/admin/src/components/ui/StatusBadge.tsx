@@ -6,8 +6,10 @@ import type {
   AdminStatus,
   AuditEventStatus,
   ServiceHealth,
+  WebhookDeliveryStatus,
 } from "@account-system/shared/types";
-import { Badge } from "@account-system/shared/ui";
+import { Badge, type BadgeVariant } from "@account-system/shared/ui";
+import { getLocalizedWebhookDeliveryStatus } from "@/lib/i18n";
 import { useLocale } from "@/components/layout/LocaleProvider";
 
 /** 账户启用/禁用状态徽章（同时适配门户用户与管理员状态） */
@@ -65,6 +67,33 @@ export function ServiceHealthBadge({
   return (
     <Badge variant={isUp ? "emerald" : "danger"} dot className={className}>
       {isUp ? t.common.statusUp : t.common.statusDown}
+    </Badge>
+  );
+}
+
+const DELIVERY_STATUS_VARIANTS: Record<WebhookDeliveryStatus, BadgeVariant> = {
+  delivered: "emerald",
+  retrying: "warning",
+  pending: "neutral",
+  dead_letter: "danger",
+};
+
+/** Webhook 投递记录状态机徽章 */
+export function WebhookDeliveryStatusBadge({
+  status,
+  className,
+}: {
+  status: WebhookDeliveryStatus;
+  className?: string;
+}) {
+  const { locale } = useLocale();
+  return (
+    <Badge
+      variant={DELIVERY_STATUS_VARIANTS[status] ?? "neutral"}
+      dot
+      className={className}
+    >
+      {getLocalizedWebhookDeliveryStatus(status, locale)}
     </Badge>
   );
 }

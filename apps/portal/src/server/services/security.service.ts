@@ -16,6 +16,7 @@ import {
 import { cacheClient } from "@account-system/shared/cache";
 import { db, ensureDatabaseReady } from "@account-system/shared/db";
 import { DomainServiceError, logger } from "@account-system/shared/http";
+import { recordAuthEventMetric } from "@account-system/shared/observability";
 import { formatZodFieldErrors } from "@account-system/shared/utils";
 import { auditLogRepository } from "@/server/repositories/audit-log.repository";
 import {
@@ -24,6 +25,7 @@ import {
 } from "@/server/repositories/session.repository";
 import { userRepository } from "@/server/repositories/user.repository";
 import { getRevokedTokenKey } from "@/server/services/auth.service";
+import { emitAccountWebhookEvent } from "@/server/services/event-emitter";
 
 export interface SecurityClientContext {
   ip?: string;
@@ -161,6 +163,14 @@ export async function revokeSingleSession(params: {
     detail: `已远程下线设备：${target.deviceLabel} (${target.ipAddress})`,
   });
 
+  await emitAccountWebhookEvent("user.sessions_revoked", {
+    userId: params.userId,
+    scope: "single",
+    revokedSessionIds: [sessionId],
+    revokedCount: 1,
+  });
+  recordAuthEventMetric("session_revoked", "success");
+
   return {
     revokedId: sessionId,
     message: "已将该设备远程下线",
@@ -256,6 +266,15 @@ export async function revokeOtherSessions(params: {
         ? `已一键下线其他 ${revokedCount} 台设备，会话版本升级至 v${updatedUser.sessionVersion}`
         : `已刷新当前设备会话版本至 v${updatedUser.sessionVersion}，其余历史令牌全部失效`,
   });
+
+  await emitAccountWebhookEvent("user.sessions_revoked", {
+    userId: params.userId,
+    scope: "others",
+    revokedSessionIds: revokedOthers.map((item) => item.id),
+    revokedCount,
+    sessionVersion: updatedUser.sessionVersion,
+  });
+  recordAuthEventMetric("sessions_revoked", "success");
 
   return {
     result: {

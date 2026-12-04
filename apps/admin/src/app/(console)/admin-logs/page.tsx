@@ -2,11 +2,18 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { ClipboardList, RefreshCw, Search } from "lucide-react";
+import {
+  ClipboardList,
+  Download,
+  FileDown,
+  RefreshCw,
+  Search,
+} from "lucide-react";
 import type {
   AdminAuditAction,
   AdminAuditLogListResult,
   AdminAuditTargetType,
+  AdminExportFormat,
 } from "@account-system/shared/types";
 import {
   Badge,
@@ -24,6 +31,7 @@ import {
 import { formatDateTime, formatShortId } from "@account-system/shared/utils";
 import {
   AdminApiError,
+  adminDownloadFile,
   adminFetch,
   buildQueryString,
   isAbortError,
@@ -36,9 +44,13 @@ import {
   getLocalizedDeviceLabel,
 } from "@/lib/i18n";
 import { useLocale } from "@/components/layout/LocaleProvider";
+import {
+  CursorPaginationBar,
+  useCursorStack,
+} from "@/components/ui/CursorPaginationBar";
 import { EmptyState, ErrorBanner } from "@/components/ui/EmptyState";
-import { PaginationBar } from "@/components/ui/PaginationBar";
 import { OutcomeBadge } from "@/components/ui/StatusBadge";
+import { useToast } from "@/components/ui/Toast";
 
 const PAGE_LIMIT = 20;
 const UUID_REGEX =
@@ -46,28 +58,34 @@ const UUID_REGEX =
 
 type StatusFilter = "all" | "success" | "failure";
 
-/** 后台管理员操作审计日志页 */
+/** 后台管理员操作审计日志页（支持 Keyset 游标分页与 CSV/JSONL 流式导出） */
 export default function AdminLogsPage() {
   const { locale, t } = useLocale();
   const clientTimeZone = useClientTimeZone();
+  const toast = useToast();
   const localeRef = React.useRef(locale);
   const dictRef = React.useRef(t);
   localeRef.current = locale;
   dictRef.current = t;
 
   const abortControllerRef = React.useRef<AbortController | null>(null);
+  const exportAbortRef = React.useRef<AbortController | null>(null);
+
   const [searchInput, setSearchInput] = React.useState("");
   const [searchQuery, setSearchQuery] = React.useState("");
   const [actionFilter, setActionFilter] = React.useState<string>("");
   const [targetFilter, setTargetFilter] = React.useState<string>("");
   const [statusFilter, setStatusFilter] = React.useState<StatusFilter>("all");
-  const [offset, setOffset] = React.useState(0);
+  const cursor = useCursorStack();
 
   const [result, setResult] = React.useState<AdminAuditLogListResult | null>(
     null
   );
   const [isLoading, setIsLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
+  const [invalidCursorError, setInvalidCursorError] = React.useState(false);
+  const [exportingFormat, setExportingFormat] =
+    React.useState<AdminExportFormat | null>(null);
 
   const loadLogs = React.useCallback(async () => {
     abortControllerRef.current?.abort();
@@ -76,6 +94,7 @@ export default function AdminLogsPage() {
 
     setIsLoading(true);
     setError(null);
+    setInvalidCursorError(false);
     try {
       const qs = buildQueryString({
         search: searchQuery,
@@ -83,7 +102,7 @@ export default function AdminLogsPage() {
         targetType: targetFilter || undefined,
         status: statusFilter,
         limit: PAGE_LIMIT,
-        offset,
+        cursor: cursor.currentCursor,
       });
       const data = await adminFetch<AdminAuditLogListResult>(
         `/api/admin/admin-logs${qs}`,
@@ -95,6 +114,9 @@ export default function AdminLogsPage() {
       if (isAbortError(err) || controller.signal.aborted) return;
       if (err instanceof AdminApiError) {
         if (err.status === 401) return;
+        if (err.code === "INVALID_CURSOR") {
+          setInvalidCursorError(true);
+        }
         setError(getLocalizedApiError(err.code, err.message, localeRef.current));
       } else {
         setError(dictRef.current.common.networkError);
@@ -104,7 +126,13 @@ export default function AdminLogsPage() {
         setIsLoading(false);
       }
     }
-  }, [searchQuery, actionFilter, targetFilter, statusFilter, offset]);
+  }, [
+    searchQuery,
+    actionFilter,
+    targetFilter,
+    statusFilter,
+    cursor.currentCursor,
+  ]);
 
   React.useEffect(() => {
     void loadLogs();
@@ -113,9 +141,15 @@ export default function AdminLogsPage() {
     };
   }, [loadLogs]);
 
+  React.useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleSearchSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setOffset(0);
+    cursor.goFirst();
     setSearchQuery(searchInput.trim());
   };
 
@@ -125,7 +159,51 @@ export default function AdminLogsPage() {
     setActionFilter("");
     setTargetFilter("");
     setStatusFilter("all");
-    setOffset(0);
+    cursor.goFirst();
+  };
+
+  const handleRetryLoad = () => {
+    if (invalidCursorError && cursor.canGoBack) {
+      cursor.goFirst();
+      return;
+    }
+    void loadLogs();
+  };
+
+  const handleExport = async (format: AdminExportFormat) => {
+    if (exportingFormat) return;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    setExportingFormat(format);
+    try {
+      const qs = buildQueryString({
+        format,
+        search: searchQuery,
+        action: actionFilter || undefined,
+        targetType: targetFilter || undefined,
+        status: statusFilter,
+      });
+      await adminDownloadFile(`/api/admin/admin-logs/export${qs}`, {
+        signal: controller.signal,
+        fallbackFilename: `admin-audit-logs.${format}`,
+      });
+      if (controller.signal.aborted) return;
+      toast.success(t.common.exportSuccessToast);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
+      if (err instanceof AdminApiError) {
+        if (err.status === 401) return;
+        toast.error(getLocalizedApiError(err.code, err.message, locale));
+      } else {
+        toast.error(t.common.networkError);
+      }
+    } finally {
+      if (exportAbortRef.current === controller) {
+        setExportingFormat(null);
+      }
+    }
   };
 
   const logs = result?.logs ?? [];
@@ -154,9 +232,9 @@ export default function AdminLogsPage() {
         </Button>
       </div>
 
-      {/* 多维筛选条 */}
+      {/* 多维筛选条 + 流式导出区 */}
       <Card>
-        <CardContent className="p-4">
+        <CardContent className="space-y-3 p-4">
           <form
             onSubmit={handleSearchSubmit}
             className="grid grid-cols-1 gap-3 md:grid-cols-12"
@@ -181,7 +259,7 @@ export default function AdminLogsPage() {
                 aria-label={t.adminLogs.actionLabel}
                 onChange={(event) => {
                   setActionFilter(event.target.value);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -202,7 +280,7 @@ export default function AdminLogsPage() {
                 aria-label={t.adminLogs.targetTypeLabel}
                 onChange={(event) => {
                   setTargetFilter(event.target.value);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -223,7 +301,7 @@ export default function AdminLogsPage() {
                 aria-label={t.adminLogs.statusLabel}
                 onChange={(event) => {
                   setStatusFilter(event.target.value as StatusFilter);
-                  setOffset(0);
+                  cursor.goFirst();
                 }}
                 className="h-9 text-xs"
               >
@@ -242,188 +320,250 @@ export default function AdminLogsPage() {
               </Button>
             </div>
           </form>
+
+          {/* CSV / JSONL 流式导出工具条（自动携带当前所有筛选条件） */}
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-hairline pt-3">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={exportingFormat !== null}
+              isLoading={exportingFormat === "csv"}
+              loadingText={t.common.exporting}
+              onClick={() => void handleExport("csv")}
+              className="h-8 text-xs"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.common.exportCsv}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={exportingFormat !== null}
+              isLoading={exportingFormat === "jsonl"}
+              loadingText={t.common.exporting}
+              onClick={() => void handleExport("jsonl")}
+              className="h-8 text-xs"
+            >
+              <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.common.exportJsonl}</span>
+            </Button>
+          </div>
         </CardContent>
       </Card>
 
       {error ? (
-        <ErrorBanner message={error} onRetry={() => void loadLogs()} />
+        <ErrorBanner message={error} onRetry={handleRetryLoad} />
       ) : null}
 
       {/* 操作日志列表 */}
       {!(error && !result && !isLoading) ? (
-      <Card>
-        {isLoading && !result ? (
-          <div className="space-y-3 p-5" aria-hidden="true">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <div
-                key={i}
-                className="h-12 animate-pulse rounded bg-surface-subtle"
-              />
-            ))}
-          </div>
-        ) : logs.length === 0 ? (
-          <EmptyState
-            icon={ClipboardList}
-            title={t.adminLogs.emptyTitle}
-            description={t.adminLogs.emptyDesc}
-            action={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={handleReset}
-              >
-                {t.common.reset}
-              </Button>
-            }
-          />
-        ) : (
-          <>
-            <div className="hidden overflow-x-auto md:block">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-hairline bg-surface-subtle/60 text-[11px] font-medium tracking-wider text-ink-secondary uppercase">
-                    <th className="px-5 py-3">{t.adminLogs.colTime}</th>
-                    <th className="px-4 py-3">{t.adminLogs.colAdmin}</th>
-                    <th className="px-4 py-3">{t.adminLogs.colAction}</th>
-                    <th className="px-4 py-3">{t.adminLogs.colTarget}</th>
-                    <th className="px-4 py-3">{t.adminLogs.colStatus}</th>
-                    <th className="px-4 py-3">{t.adminLogs.colIpDevice}</th>
-                    <th className="px-5 py-3">{t.adminLogs.colDetail}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-hairline">
-                  {logs.map((item) => {
-                    const linkableUser =
-                      item.targetType === "user" && UUID_REGEX.test(item.targetId);
-                    const visibleDetail = getLocalizedAuditDetail(
-                      item.detail,
-                      locale
-                    );
-                    const actorName =
-                      item.adminDisplayName || t.common.removedAdmin;
-                    const actorSub =
-                      item.adminEmail ||
-                      (item.adminId ? `#${formatShortId(item.adminId)}` : "--");
-                    return (
-                      <tr
-                        key={item.id}
-                        className="transition-colors hover:bg-surface-subtle/40"
-                      >
-                        <td className="px-5 py-3 text-ink-secondary tabular-mono whitespace-nowrap">
-                          {formatDateTime(item.createdAt, clientTimeZone, locale)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <p className="font-medium text-ink">{actorName}</p>
-                          <p className="text-[11px] text-ink-secondary tabular-mono">
-                            {actorSub}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3 font-medium text-ink whitespace-nowrap">
-                          {getLocalizedAdminActionLabel(item.action, locale)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex flex-col items-start gap-1">
-                            <Badge variant="outline">
-                              {getLocalizedAdminTargetLabel(
-                                item.targetType,
+        <Card>
+          {isLoading && !result ? (
+            <div className="space-y-3 p-5" aria-hidden="true">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="h-12 animate-pulse rounded bg-surface-subtle"
+                />
+              ))}
+            </div>
+          ) : logs.length === 0 ? (
+            <EmptyState
+              icon={ClipboardList}
+              title={t.adminLogs.emptyTitle}
+              description={t.adminLogs.emptyDesc}
+              action={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleReset}
+                >
+                  {t.common.reset}
+                </Button>
+              }
+            />
+          ) : (
+            <>
+              <div className="hidden overflow-x-auto md:block">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-hairline bg-surface-subtle/60 text-[11px] font-medium tracking-wider text-ink-secondary uppercase">
+                      <th className="px-5 py-3">{t.adminLogs.colTime}</th>
+                      <th className="px-4 py-3">{t.adminLogs.colAdmin}</th>
+                      <th className="px-4 py-3">{t.adminLogs.colAction}</th>
+                      <th className="px-4 py-3">{t.adminLogs.colTarget}</th>
+                      <th className="px-4 py-3">{t.adminLogs.colStatus}</th>
+                      <th className="px-4 py-3">{t.adminLogs.colIpDevice}</th>
+                      <th className="px-5 py-3">{t.adminLogs.colDetail}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {logs.map((item) => {
+                      const linkableUser =
+                        item.targetType === "user" &&
+                        UUID_REGEX.test(item.targetId);
+                      const linkableWebhook = item.targetType === "webhook";
+                      const visibleDetail = getLocalizedAuditDetail(
+                        item.detail,
+                        locale
+                      );
+                      const actorName =
+                        item.adminDisplayName || t.common.removedAdmin;
+                      const actorSub =
+                        item.adminEmail ||
+                        (item.adminId
+                          ? `#${formatShortId(item.adminId)}`
+                          : "--");
+                      return (
+                        <tr
+                          key={item.id}
+                          className="transition-colors hover:bg-surface-subtle/40"
+                        >
+                          <td className="whitespace-nowrap px-5 py-3 text-ink-secondary tabular-mono">
+                            {formatDateTime(
+                              item.createdAt,
+                              clientTimeZone,
+                              locale
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <p className="font-medium text-ink">{actorName}</p>
+                            <p className="text-[11px] text-ink-secondary tabular-mono">
+                              {actorSub}
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 font-medium text-ink">
+                            {getLocalizedAdminActionLabel(item.action, locale)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-col items-start gap-1">
+                              <Badge variant="outline">
+                                {getLocalizedAdminTargetLabel(
+                                  item.targetType,
+                                  locale
+                                )}
+                              </Badge>
+                              {item.targetId ? (
+                                linkableUser ? (
+                                  <Link
+                                    href={`/users/${item.targetId}`}
+                                    className="text-[11px] text-accent-text tabular-mono hover:underline"
+                                  >
+                                    #{formatShortId(item.targetId)}
+                                  </Link>
+                                ) : linkableWebhook ? (
+                                  <Link
+                                    href="/webhooks"
+                                    className="text-[11px] text-accent-text tabular-mono hover:underline"
+                                  >
+                                    {UUID_REGEX.test(item.targetId)
+                                      ? `#${formatShortId(item.targetId)}`
+                                      : item.targetId}
+                                  </Link>
+                                ) : (
+                                  <span className="text-[11px] text-ink-secondary tabular-mono">
+                                    {UUID_REGEX.test(item.targetId)
+                                      ? `#${formatShortId(item.targetId)}`
+                                      : item.targetId}
+                                  </span>
+                                )
+                              ) : null}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <OutcomeBadge status={item.status} />
+                          </td>
+                          <td className="px-4 py-3">
+                            <p className="text-ink tabular-mono">
+                              {item.ipAddress}
+                            </p>
+                            <p className="text-[11px] text-ink-secondary">
+                              {getLocalizedDeviceLabel(
+                                item.deviceLabel,
                                 locale
                               )}
-                            </Badge>
-                            {item.targetId ? (
-                              linkableUser ? (
-                                <Link
-                                  href={`/users/${item.targetId}`}
-                                  className="text-[11px] text-accent-text tabular-mono hover:underline"
-                                >
-                                  #{formatShortId(item.targetId)}
-                                </Link>
-                              ) : (
-                                <span className="text-[11px] text-ink-secondary tabular-mono">
-                                  {UUID_REGEX.test(item.targetId)
-                                    ? `#${formatShortId(item.targetId)}`
-                                    : item.targetId}
-                                </span>
-                              )
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <OutcomeBadge status={item.status} />
-                        </td>
-                        <td className="px-4 py-3">
-                          <p className="text-ink tabular-mono">
-                            {item.ipAddress}
-                          </p>
-                          <p className="text-[11px] text-ink-secondary">
-                            {getLocalizedDeviceLabel(item.deviceLabel, locale)}
-                          </p>
-                        </td>
-                        <td className="max-w-xs px-5 py-3 text-ink-secondary">
-                          <span className="line-clamp-2">
-                            {visibleDetail ?? "--"}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                            </p>
+                          </td>
+                          <td className="max-w-xs px-5 py-3 text-ink-secondary">
+                            <span className="line-clamp-2">
+                              {visibleDetail ?? "--"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
 
-            <div className="divide-y divide-hairline md:hidden">
-              {logs.map((item) => {
-                const visibleDetail = getLocalizedAuditDetail(
-                  item.detail,
-                  locale
-                );
-                const actorLabel =
-                  item.adminEmail ||
-                  item.adminDisplayName ||
-                  t.common.removedAdmin;
-                return (
-                  <div key={item.id} className="space-y-2 p-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-ink">
-                        {getLocalizedAdminActionLabel(item.action, locale)}
-                      </span>
-                      <OutcomeBadge status={item.status} />
+              <div className="divide-y divide-hairline md:hidden">
+                {logs.map((item) => {
+                  const visibleDetail = getLocalizedAuditDetail(
+                    item.detail,
+                    locale
+                  );
+                  const actorLabel =
+                    item.adminEmail ||
+                    item.adminDisplayName ||
+                    t.common.removedAdmin;
+                  return (
+                    <div key={item.id} className="space-y-2 p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-ink">
+                          {getLocalizedAdminActionLabel(item.action, locale)}
+                        </span>
+                        <OutcomeBadge status={item.status} />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-ink">
+                          {actorLabel}
+                        </span>
+                        <span className="text-ink-secondary tabular-mono">
+                          {formatDateTime(
+                            item.createdAt,
+                            clientTimeZone,
+                            locale
+                          )}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+                        <Badge variant="outline">
+                          {getLocalizedAdminTargetLabel(
+                            item.targetType,
+                            locale
+                          )}
+                        </Badge>
+                        <span className="tabular-mono">{item.ipAddress}</span>
+                      </div>
+                      {visibleDetail ? (
+                        <p className="text-xs text-ink-secondary">
+                          {visibleDetail}
+                        </p>
+                      ) : null}
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-ink">{actorLabel}</span>
-                      <span className="text-ink-secondary tabular-mono">
-                        {formatDateTime(item.createdAt, clientTimeZone, locale)}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
-                      <Badge variant="outline">
-                        {getLocalizedAdminTargetLabel(item.targetType, locale)}
-                      </Badge>
-                      <span className="tabular-mono">{item.ipAddress}</span>
-                    </div>
-                    {visibleDetail ? (
-                      <p className="text-xs text-ink-secondary">
-                        {visibleDetail}
-                      </p>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
 
-            {result ? (
-              <PaginationBar
-                total={result.total}
-                limit={result.limit}
-                offset={result.offset}
-                hasMore={result.hasMore}
-                onPageChange={setOffset}
-                disabled={isLoading}
-              />
-            ) : null}
-          </>
-        )}
-      </Card>
+              {result ? (
+                <CursorPaginationBar
+                  total={result.total}
+                  shownCount={logs.length}
+                  pageNumber={cursor.pageNumber}
+                  hasMore={result.hasMore}
+                  nextCursor={result.nextCursor}
+                  onFirst={cursor.goFirst}
+                  onPrev={cursor.goPrev}
+                  onNext={() => cursor.goNext(result.nextCursor)}
+                  disabled={isLoading}
+                />
+              ) : null}
+            </>
+          )}
+        </Card>
       ) : null}
     </div>
   );

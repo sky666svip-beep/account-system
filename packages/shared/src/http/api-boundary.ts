@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import type { ZodType, ZodTypeDef } from "zod";
 import { extractClientIp } from "../cache/rate-limiter";
 import { getServerEnv } from "../config/env";
+import { recordHttpRequestMetric } from "../observability/metrics";
 import type { ApiError, ApiSuccess } from "../types";
 import { formatZodFieldErrors } from "../utils";
 import { uuidParamSchema } from "../validations/admin";
@@ -617,7 +618,15 @@ export function createBasePublicApiHandler<TExtra = unknown>(
       }
     }
 
-    const durationMs = Number((performance.now() - startTime).toFixed(1));
+    const elapsedMs = performance.now() - startTime;
+    const durationMs = Number(elapsedMs.toFixed(1));
+    recordHttpRequestMetric({
+      method: request.method,
+      route: request.nextUrl?.pathname || scope,
+      status: response.status,
+      durationSeconds: elapsedMs / 1_000,
+    });
+
     if (durationMs >= SLOW_REQUEST_THRESHOLD_MS) {
       logger.warn(
         scope,

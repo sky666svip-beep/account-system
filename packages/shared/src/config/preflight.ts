@@ -234,6 +234,33 @@ export function runProductionPreflight(
     });
   }
 
+  // 7. Webhook SSRF 放宽开关生产态安全告警与显式加密密钥强度校验
+  const webhookAllowPrivateRaw =
+    env.WEBHOOK_ALLOW_PRIVATE_URLS?.trim().toLowerCase() ?? "";
+  if (
+    isProduction &&
+    (webhookAllowPrivateRaw === "true" ||
+      webhookAllowPrivateRaw === "1" ||
+      webhookAllowPrivateRaw === "yes")
+  ) {
+    warnings.push({
+      code: "WEBHOOK_ALLOW_PRIVATE_URLS_IN_PRODUCTION",
+      field: "WEBHOOK_ALLOW_PRIVATE_URLS",
+      message:
+        "生产环境已开启 WEBHOOK_ALLOW_PRIVATE_URLS=true，将允许 Webhook 访问 HTTP 与私有内网地址，存在 SSRF 风险",
+    });
+  }
+
+  const webhookEncryptionKey = env.WEBHOOK_ENCRYPTION_KEY?.trim() ?? "";
+  if (webhookEncryptionKey && isWeakOrPlaceholderSecret(webhookEncryptionKey)) {
+    pushSeverityIssue(isProduction, errors, warnings, {
+      code: "WEBHOOK_ENCRYPTION_KEY_WEAK",
+      field: "WEBHOOK_ENCRYPTION_KEY",
+      message:
+        "WEBHOOK_ENCRYPTION_KEY 长度不足 32 字节或命中占位弱密钥，请替换为随机高熵密钥",
+    });
+  }
+
   return {
     ok: errors.length === 0,
     isProduction,
