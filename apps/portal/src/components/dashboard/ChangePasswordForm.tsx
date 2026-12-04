@@ -52,13 +52,13 @@ const initialPasswordClientSchema = z
     code: otpCodeSchema,
     newPassword: strongPasswordSchema,
     confirmPassword: z
-      .string({ required_error: "请再次输入新密码" })
+      .string({ error: "请再次输入新密码" })
       .min(1, "请再次输入新密码"),
   })
   .superRefine((data, ctx) => {
     if (data.newPassword !== data.confirmPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["confirmPassword"],
         message: "两次输入的密码不一致",
       });

@@ -238,7 +238,7 @@ const emptyToUndefined = (value: unknown): unknown =>
 
 /** 通用 UUID 路径参数校验 */
 export const uuidParamSchema = z
-  .string({ required_error: "缺少资源标识" })
+  .string({ error: "缺少资源标识" })
   .trim()
   .uuid("无效的 UUID 标识格式");
 
@@ -246,7 +246,7 @@ export const uuidParamSchema = z
 export const adminLoginSchema = z.object({
   email: normalizedEmailSchema,
   password: z
-    .string({ required_error: "请输入登录密码" })
+    .string({ error: "请输入登录密码" })
     .min(6, "密码长度至少为 6 位")
     .max(128, "密码长度不能超过 128 位"),
 });
@@ -256,25 +256,25 @@ export type AdminLoginInput = z.infer<typeof adminLoginSchema>;
 export const adminChangePasswordSchema = z
   .object({
     currentPassword: z
-      .string({ required_error: "请输入当前密码" })
+      .string({ error: "请输入当前密码" })
       .min(1, "请输入当前密码")
       .max(128, "密码长度不能超过 128 位"),
     newPassword: strongPasswordSchema,
     confirmPassword: z
-      .string({ required_error: "请再次输入新密码" })
+      .string({ error: "请再次输入新密码" })
       .min(1, "请再次输入新密码"),
   })
   .superRefine((data, ctx) => {
     if (data.newPassword === data.currentPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["newPassword"],
         message: "新密码不能与当前密码相同",
       });
     }
     if (data.newPassword !== data.confirmPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["confirmPassword"],
         message: "两次输入的密码不一致",
       });
@@ -303,7 +303,7 @@ export const adminUserListQuerySchema = z.object({
   limit: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "limit 必须为整数" })
+      .number({ error: "limit 必须为整数" })
       .int("limit 必须为整数")
       .min(1, "每页条数最少为 1")
       .max(100, "每页条数最多为 100")
@@ -312,7 +312,7 @@ export const adminUserListQuerySchema = z.object({
   offset: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "offset 必须为整数" })
+      .number({ error: "offset 必须为整数" })
       .int("offset 必须为整数")
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
@@ -328,7 +328,7 @@ export type AdminUserListQueryInput = z.infer<typeof adminUserListQuerySchema>;
 /** 后台启用/禁用用户状态请求校验 */
 export const adminUpdateUserStatusSchema = z.object({
   status: z.enum(["active", "disabled"], {
-    required_error: "请选择目标账户状态",
+    error: "请选择目标账户状态",
   }),
   reason: z
     .string()
@@ -343,12 +343,12 @@ export type AdminUpdateUserStatusInput = z.infer<
 /** 后台编辑用户基本资料请求校验 */
 export const adminUpdateUserProfileSchema = z.object({
   displayName: z
-    .string({ required_error: "请输入显示名称" })
+    .string({ error: "请输入显示名称" })
     .trim()
     .min(1, "显示名称不能为空")
     .max(64, "显示名称不能超过 64 个字符"),
   timezone: z
-    .string({ required_error: "请选择时区" })
+    .string({ error: "请选择时区" })
     .trim()
     .min(1, "请选择有效时区")
     .max(64, "时区标识符不能超过 64 个字符")
@@ -407,7 +407,7 @@ export const adminSecurityLogQuerySchema = z.object({
   limit: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "limit 必须为整数" })
+      .number({ error: "limit 必须为整数" })
       .int("limit 必须为整数")
       .min(1, "每页条数最少为 1")
       .max(100, "每页条数最多为 100")
@@ -416,7 +416,7 @@ export const adminSecurityLogQuerySchema = z.object({
   offset: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "offset 必须为整数" })
+      .number({ error: "offset 必须为整数" })
       .int("offset 必须为整数")
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
@@ -453,7 +453,7 @@ export const adminAuditLogQuerySchema = z.object({
   limit: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "limit 必须为整数" })
+      .number({ error: "limit 必须为整数" })
       .int("limit 必须为整数")
       .min(1, "每页条数最少为 1")
       .max(100, "每页条数最多为 100")
@@ -462,7 +462,7 @@ export const adminAuditLogQuerySchema = z.object({
   offset: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "offset 必须为整数" })
+      .number({ error: "offset 必须为整数" })
       .int("offset 必须为整数")
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
@@ -492,7 +492,7 @@ export const adminAccountListQuerySchema = z.object({
   limit: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "limit 必须为整数" })
+      .number({ error: "limit 必须为整数" })
       .int("limit 必须为整数")
       .min(1, "每页条数最少为 1")
       .max(100, "每页条数最多为 100")
@@ -501,7 +501,7 @@ export const adminAccountListQuerySchema = z.object({
   offset: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "offset 必须为整数" })
+      .number({ error: "offset 必须为整数" })
       .int("offset 必须为整数")
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)
@@ -520,12 +520,12 @@ export type AdminAccountListQueryInput = z.infer<
 export const adminCreateAccountSchema = z.object({
   email: normalizedEmailSchema,
   displayName: z
-    .string({ required_error: "请输入管理员姓名" })
+    .string({ error: "请输入管理员姓名" })
     .trim()
     .min(1, "管理员姓名不能为空")
     .max(64, "管理员姓名不能超过 64 个字符"),
   password: strongPasswordSchema,
-  role: z.enum(ADMIN_ROLES, { required_error: "请选择管理员角色" }),
+  role: z.enum(ADMIN_ROLES, { error: "请选择管理员角色" }),
 });
 export type AdminCreateAccountInput = z.infer<typeof adminCreateAccountSchema>;
 
@@ -556,7 +556,7 @@ export type AdminUpdateAccountInput = z.infer<typeof adminUpdateAccountSchema>;
 export const adminCreateUserSchema = z.object({
   email: normalizedEmailSchema,
   displayName: z
-    .string({ required_error: "请输入显示名称" })
+    .string({ error: "请输入显示名称" })
     .trim()
     .min(1, "显示名称不能为空")
     .max(64, "显示名称不能超过 64 个字符"),
@@ -610,7 +610,7 @@ export type AdminCleanupTriggerInput = z.infer<
 
 const batchUserIdsSchema = z
   .array(z.string().trim().uuid("无效的用户 ID 格式"), {
-    required_error: "请至少选择一个目标用户",
+    error: "请至少选择一个目标用户",
   })
   .min(1, "请至少选择 1 个目标用户")
   .max(100, "单次批量操作最多支持 100 个用户")
@@ -620,7 +620,7 @@ const batchUserIdsSchema = z
 export const adminBatchUserStatusSchema = z.object({
   userIds: batchUserIdsSchema,
   status: z.enum(["active", "disabled"], {
-    required_error: "请选择目标账户状态",
+    error: "请选择目标账户状态",
   }),
   reason: z
     .string()
@@ -651,11 +651,11 @@ export type AdminExportFormat = (typeof ADMIN_EXPORT_FORMATS)[number];
 
 /** 后台数据导出格式校验（csv | jsonl） */
 export const adminExportFormatSchema = z.enum(ADMIN_EXPORT_FORMATS, {
-  errorMap: () => ({ message: "仅支持 csv 或 jsonl 导出格式" }),
+  error: "仅支持 csv 或 jsonl 导出格式",
 });
 
 const webhookUrlSchema = z
-  .string({ required_error: "请输入 Webhook 目标地址" })
+  .string({ error: "请输入 Webhook 目标地址" })
   .trim()
   .min(1, "请输入 Webhook 目标地址")
   .max(512, "Webhook 目标地址不能超过 512 个字符")
@@ -670,7 +670,7 @@ const webhookUrlSchema = z
 
 const webhookEventsSchema = z
   .array(z.enum(WEBHOOK_SUBSCRIBABLE_EVENTS), {
-    required_error: "请至少订阅一个 Webhook 事件",
+    error: "请至少订阅一个 Webhook 事件",
   })
   .min(1, "请至少订阅一个 Webhook 事件")
   .max(32, "单端点最多订阅 32 项事件")
@@ -679,7 +679,7 @@ const webhookEventsSchema = z
 /** 后台创建 Webhook 端点请求校验 */
 export const adminCreateWebhookSchema = z.object({
   name: z
-    .string({ required_error: "请输入端点名称" })
+    .string({ error: "请输入端点名称" })
     .trim()
     .min(1, "端点名称不能为空")
     .max(100, "端点名称不能超过 100 个字符"),
@@ -692,13 +692,13 @@ export const adminCreateWebhookSchema = z.object({
     .default(""),
   status: z.enum(WEBHOOK_ENDPOINT_STATUSES).default("active"),
   timeoutMs: z.coerce
-    .number({ invalid_type_error: "超时时间必须为整数" })
+    .number({ error: "超时时间必须为整数" })
     .int("超时时间必须为整数")
     .min(1000, "超时时间不能小于 1000ms")
     .max(30000, "超时时间不能超过 30000ms")
     .default(5000),
   maxRetries: z.coerce
-    .number({ invalid_type_error: "最大重试次数必须为整数" })
+    .number({ error: "最大重试次数必须为整数" })
     .int("最大重试次数必须为整数")
     .min(0, "最大重试次数不能为负数")
     .max(10, "最大重试次数不能超过 10 次")
@@ -724,13 +724,13 @@ export const adminUpdateWebhookSchema = z
       .optional(),
     status: z.enum(WEBHOOK_ENDPOINT_STATUSES).optional(),
     timeoutMs: z.coerce
-      .number({ invalid_type_error: "超时时间必须为整数" })
+      .number({ error: "超时时间必须为整数" })
       .int("超时时间必须为整数")
       .min(1000, "超时时间不能小于 1000ms")
       .max(30000, "超时时间不能超过 30000ms")
       .optional(),
     maxRetries: z.coerce
-      .number({ invalid_type_error: "最大重试次数必须为整数" })
+      .number({ error: "最大重试次数必须为整数" })
       .int("最大重试次数必须为整数")
       .min(0, "最大重试次数不能为负数")
       .max(10, "最大重试次数不能超过 10 次")
@@ -768,7 +768,7 @@ export const adminWebhookDeliveryListQuerySchema = z.object({
   limit: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "limit 必须为整数" })
+      .number({ error: "limit 必须为整数" })
       .int("limit 必须为整数")
       .min(1, "每页条数最少为 1")
       .max(100, "每页条数最多为 100")
@@ -777,7 +777,7 @@ export const adminWebhookDeliveryListQuerySchema = z.object({
   offset: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "offset 必须为整数" })
+      .number({ error: "offset 必须为整数" })
       .int("offset 必须为整数")
       .min(0, "偏移量不能为负数")
       .max(MAX_ADMIN_QUERY_OFFSET, `偏移量不能超过 ${MAX_ADMIN_QUERY_OFFSET}`)

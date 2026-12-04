@@ -96,12 +96,8 @@ const serverEnvSchema = z.object({
     .string()
     .trim()
     .transform((value) => value.replace(/^:+|:+$/g, ""))
-    .pipe(
-      z
-        .string()
-        .regex(CACHE_PREFIX_PATTERN, "CACHE_KEY_PREFIX 格式无效")
-        .default("acct")
-    ),
+    .pipe(z.string().regex(CACHE_PREFIX_PATTERN, "CACHE_KEY_PREFIX 格式无效"))
+    .default("acct"),
   DB_POOL_MAX: z.coerce.number().int().min(1).max(200).default(20),
   DB_PREPARE: z.boolean().default(true),
   DB_STATEMENT_TIMEOUT_MS: z.coerce

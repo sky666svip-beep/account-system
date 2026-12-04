@@ -184,7 +184,7 @@ export function getInitials(displayName: string, fallbackEmail = ""): string {
 export function formatZodFieldErrors(error: ZodError): Record<string, string> {
   const fieldErrors: Record<string, string> = {};
   for (const issue of error.issues) {
-    const fieldName = issue.path.join(".") || "_root";
+    const fieldName = issue.path.map(String).join(".") || "_root";
     if (!fieldErrors[fieldName]) {
       fieldErrors[fieldName] = issue.message;
     }

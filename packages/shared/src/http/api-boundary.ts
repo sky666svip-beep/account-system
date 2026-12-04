@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { ZodType, ZodTypeDef } from "zod";
+import type { ZodType } from "zod";
 import { extractClientIp } from "../cache/rate-limiter";
 import { getServerEnv } from "../config/env";
 import { recordHttpRequestMetric } from "../observability/metrics";
@@ -351,16 +351,15 @@ async function readRequestTextWithLimit(
 /**
  * 安全解析 JSON 请求体：
  * - 内置流式字节上限守卫（默认 16KB，超限提前中止流并抛出 413 PAYLOAD_TOO_LARGE）
- * - 支持含 .default() / z.preprocess() 的 Zod 三参泛型 Schema 精确推导输出类型
+ * - 支持含 .default() / z.preprocess() 的 Zod 泛型 Schema 精确推导输出类型
  * - 支持通过 options.allowEmpty 允许空体按 `{}` 解析
  */
 export async function parseJsonBody<
   TOutput = unknown,
-  TDef extends ZodTypeDef = ZodTypeDef,
   TInput = unknown,
 >(
   request: Request,
-  schema?: ZodType<TOutput, TDef, TInput>,
+  schema?: ZodType<TOutput, TInput>,
   messageOrOptions?: string | ParseJsonBodyOptions,
   maxBytesArg?: number
 ): Promise<TOutput> {
@@ -433,11 +432,10 @@ export function parseUuidPathParam(
 /** 解析并校验 URL 查询参数（精确推导含 preprocess/default 的 Zod 输出类型） */
 export function parseQueryParams<
   TOutput,
-  TDef extends ZodTypeDef = ZodTypeDef,
   TInput = unknown,
 >(
   request: NextRequest | Request,
-  schema: ZodType<TOutput, TDef, TInput>,
+  schema: ZodType<TOutput, TInput>,
   fallbackMessage = "查询参数格式无效"
 ): TOutput {
   const searchParams =

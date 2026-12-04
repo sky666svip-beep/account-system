@@ -6,3 +6,5 @@ allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
   - tailwind-merge@3.7.2
+overrides:
+  "next>postcss": "^8.5.34"

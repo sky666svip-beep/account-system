@@ -92,12 +92,12 @@ export const avatarUrlSchema = z
 /** 更新账户基本资料的前后端同构校验规则（通用中性身份模型） */
 export const updateProfileSchema = z.object({
   displayName: z
-    .string({ required_error: "请输入显示名称" })
+    .string({ error: "请输入显示名称" })
     .trim()
     .min(1, "显示名称不能为空")
     .max(64, "显示名称不能超过 64 个字符"),
   timezone: z
-    .string({ required_error: "请选择时区" })
+    .string({ error: "请选择时区" })
     .trim()
     .min(1, "请选择有效时区")
     .max(64, "时区标识符不能超过 64 个字符")

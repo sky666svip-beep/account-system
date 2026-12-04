@@ -85,7 +85,7 @@ export const auditLogQuerySchema = z.object({
   limit: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "limit 必须为整数" })
+      .number({ error: "limit 必须为整数" })
       .int("limit 必须为整数")
       .min(1, "每页条数最少为 1")
       .max(50, "每页条数最多为 50")
@@ -94,7 +94,7 @@ export const auditLogQuerySchema = z.object({
   offset: z.preprocess(
     emptyToUndefined,
     z.coerce
-      .number({ invalid_type_error: "offset 必须为整数" })
+      .number({ error: "offset 必须为整数" })
       .int("offset 必须为整数")
       .min(0, "偏移量不能为负数")
       .max(MAX_QUERY_OFFSET, `偏移量不能超过 ${MAX_QUERY_OFFSET}`)
@@ -114,7 +114,7 @@ export type AuditLogQueryInput = z.infer<typeof auditLogQuerySchema>;
 
 /** DELETE /api/account/sessions/[sessionId] 路径参数校验 */
 export const sessionIdParamSchema = z
-  .string({ required_error: "缺少会话标识" })
+  .string({ error: "缺少会话标识" })
   .trim()
   .uuid("无效的会话标识格式");
 

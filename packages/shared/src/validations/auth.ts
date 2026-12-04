@@ -5,7 +5,7 @@ import {
 } from "./email-policy";
 
 export const normalizedEmailSchema = z
-  .string({ required_error: "请输入邮箱地址" })
+  .string({ error: "请输入邮箱地址" })
   .trim()
   .toLowerCase()
   .min(1, "请输入邮箱地址")
@@ -16,7 +16,7 @@ export const normalizedEmailSchema = z
 export const loginSchema = z.object({
   email: normalizedEmailSchema,
   password: z
-    .string({ required_error: "请输入登录密码" })
+    .string({ error: "请输入登录密码" })
     .min(6, "密码长度至少为 6 位")
     .max(128, "密码长度不能超过 128 位"),
 });
@@ -38,13 +38,13 @@ export const publicVerificationPurposeSchema = z.enum([
 
 /** 6 位数字邮箱验证码校验规则 */
 export const otpCodeSchema = z
-  .string({ required_error: "请输入 6 位数字验证码" })
+  .string({ error: "请输入 6 位数字验证码" })
   .trim()
   .regex(/^\d{6}$/, "验证码必须为 6 位数字");
 
 /** 注册、找回与修改密码统一的强密码策略：8～64 位、无空白、含大小写字母与数字 */
 export const strongPasswordSchema = z
-  .string({ required_error: "请输入密码" })
+  .string({ error: "请输入密码" })
   .min(8, "密码长度至少为 8 位")
   .max(64, "密码长度不能超过 64 位")
   .refine((value) => !/\s/.test(value), "密码不能包含空格或空白字符")
@@ -128,7 +128,7 @@ export const sendCodeSchema = z
       !isAllowedRegistrationEmail(data.email)
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["email"],
         message: getAllowedEmailDomainsHint(),
       });
@@ -147,10 +147,10 @@ export const registerSchema = z
     code: otpCodeSchema,
     password: strongPasswordSchema,
     confirmPassword: z
-      .string({ required_error: "请再次输入密码" })
+      .string({ error: "请再次输入密码" })
       .min(1, "请再次输入密码"),
     displayName: z
-      .string({ required_error: "请输入显示名称" })
+      .string({ error: "请输入显示名称" })
       .trim()
       .min(1, "显示名称不能为空")
       .max(64, "显示名称不能超过 64 个字符"),
@@ -158,7 +158,7 @@ export const registerSchema = z
   .superRefine((data, ctx) => {
     if (data.password !== data.confirmPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["confirmPassword"],
         message: "两次输入的密码不一致",
       });
@@ -174,13 +174,13 @@ export const resetPasswordSchema = z
     code: otpCodeSchema,
     newPassword: strongPasswordSchema,
     confirmPassword: z
-      .string({ required_error: "请再次输入新密码" })
+      .string({ error: "请再次输入新密码" })
       .min(1, "请再次输入新密码"),
   })
   .superRefine((data, ctx) => {
     if (data.newPassword !== data.confirmPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["confirmPassword"],
         message: "两次输入的密码不一致",
       });
@@ -193,26 +193,26 @@ export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
 export const changePasswordSchema = z
   .object({
     currentPassword: z
-      .string({ required_error: "请输入当前密码" })
+      .string({ error: "请输入当前密码" })
       .min(1, "请输入当前密码")
       .max(128, "密码长度不能超过 128 位"),
     code: otpCodeSchema,
     newPassword: strongPasswordSchema,
     confirmPassword: z
-      .string({ required_error: "请再次输入新密码" })
+      .string({ error: "请再次输入新密码" })
       .min(1, "请再次输入新密码"),
   })
   .superRefine((data, ctx) => {
     if (data.newPassword === data.currentPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["newPassword"],
         message: "新密码不能与当前密码相同",
       });
     }
     if (data.newPassword !== data.confirmPassword) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["confirmPassword"],
         message: "两次输入的密码不一致",
       });
