@@ -51,6 +51,7 @@ import {
   parseExpiresInSeconds,
   signJwtToken,
   signSessionToken,
+  verifyPortalAccessTokenWithJwks,
   verifySessionToken,
 } from "@account-system/shared/auth/jwt";
 import {
@@ -124,6 +125,8 @@ import {
   verifyCsrfOrigin,
 } from "@/server/http/api-handler";
 import { middleware } from "@/middleware";
+import { GET as jwksRouteGet } from "@/app/.well-known/jwks.json/route";
+import { POST as loginRoutePost } from "@/app/api/auth/login/route";
 import { POST as logoutRoutePost } from "@/app/api/auth/logout/route";
 import { GET as liveRouteGet } from "@/app/api/live/route";
 import { GET as readyRouteGet } from "@/app/api/ready/route";
@@ -2679,7 +2682,7 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
     expect(clearHeader).toMatch(/Max-Age=0/i);
   });
 
-  it("门户 OpenAPI 3.1.0 契约文档应完整覆盖全 21 路径/22 操作、版本 3.0.0、状态码、响应头与零幽灵枚举", async () => {
+  it("门户 OpenAPI 3.1.0 契约文档应完整覆盖全 22 路径/23 操作、版本 3.0.0、状态码、响应头与零幽灵枚举", async () => {
     const specPath = path.resolve(__dirname, "../docs/openapi.json");
     const spec = JSON.parse(readFileSync(specPath, "utf8")) as {
       openapi: string;
@@ -2713,6 +2716,8 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
         schemas: {
           ApiErrorCode: { enum: string[] };
           HealthStatus: { required: string[] };
+          PortalPublicJwk?: { required?: string[]; properties?: Record<string, unknown> };
+          PortalPublicJwks?: { required?: string[]; properties?: Record<string, unknown> };
           AuditLogsSuccessResponse: {
             properties: {
               data: {
@@ -2741,12 +2746,13 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
     expect(spec.openapi).toBe("3.1.0");
     expect(spec.info.version).toBe("3.0.0");
 
-    // 1. 精确覆盖全部 21 个路径与 22 个操作
+    // 1. 精确覆盖全部 22 个路径与 23 个操作（含 RFC 7517 JWKS 公开发现端点）
     const expectedPathMethods: Record<string, string[]> = {
       "/api/health": ["get"],
       "/api/live": ["get"],
       "/api/ready": ["get"],
       "/api/metrics": ["get"],
+      "/.well-known/jwks.json": ["get"],
       "/api/auth/send-code": ["post"],
       "/api/auth/register": ["post"],
       "/api/auth/login": ["post"],
@@ -2775,7 +2781,23 @@ describe("V7 v2.0.0 生产级安全加固、原子并发防线与 OpenAPI 3.1.0 
       expect(actualMethods).toEqual([...methods].sort());
       totalOperations += actualMethods.length;
     }
-    expect(totalOperations).toBe(22);
+    expect(totalOperations).toBe(23);
+
+    // 1.1 验证 JWKS 公开端点契约（application/jwk-set+json 与 PortalPublicJwks / PortalPublicJwk Schema）
+    const jwksOkResp = spec.paths["/.well-known/jwks.json"].get.responses[
+      "200"
+    ] as {
+      content?: Record<string, { schema?: { $ref?: string } }>;
+    };
+    expect(
+      jwksOkResp.content?.["application/jwk-set+json"]?.schema?.$ref
+    ).toBe("#/components/schemas/PortalPublicJwks");
+    expect(spec.components.schemas.PortalPublicJwk?.required).toEqual(
+      expect.arrayContaining(["kty", "use", "alg", "kid"])
+    );
+    expect(spec.components.schemas.PortalPublicJwks?.required).toEqual(
+      expect.arrayContaining(["keys"])
+    );
 
     // 2. 邮件发送失败统一为 502 MAIL_DELIVERY_FAILED（杜绝旧 503）
     expect(spec.paths["/api/auth/send-code"].post.responses["502"]).toEqual({
@@ -4120,6 +4142,330 @@ describe("v3.0.0 通用 OAuth/OIDC、Webhook 埋点、游标分页、K8s 探针�
       } else {
         process.env.TRUST_PROXY = prevTrustProxy;
       }
+    }
+  });
+});
+
+describe("JWT 密钥轮换、非对称 EdDSA 登录与 /.well-known/jwks.json 回归", () => {
+  const JWT_ENV_KEYS = [
+    "JWT_SECRET",
+    "JWT_SECRET_PREVIOUS",
+    "JWT_PRIVATE_KEY",
+    "JWT_PUBLIC_KEYS_PREVIOUS",
+    "JWT_KEY_ID",
+    "JWT_SIGNING_ALG",
+    "JWT_ISSUER",
+  ] as const;
+
+  function snapshotJwtEnv(): Record<string, string | undefined> {
+    const snapshot: Record<string, string | undefined> = {};
+    for (const key of JWT_ENV_KEYS) {
+      snapshot[key] = process.env[key];
+    }
+    return snapshot;
+  }
+
+  function restoreJwtEnv(snapshot: Record<string, string | undefined>): void {
+    for (const key of JWT_ENV_KEYS) {
+      if (snapshot[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = snapshot[key];
+      }
+    }
+    resetServerEnvCache();
+  }
+
+  it("默认 HS256 模式下 GET /.well-known/jwks.json 应返回 200、application/jwk-set+json 与空 keys 数组，且门户 SDK 导出完备", async () => {
+    const envSnapshot = snapshotJwtEnv();
+    try {
+      delete process.env.JWT_PRIVATE_KEY;
+      delete process.env.JWT_PUBLIC_KEYS_PREVIOUS;
+      delete process.env.JWT_KEY_ID;
+      delete process.env.JWT_SIGNING_ALG;
+      delete process.env.JWT_SECRET_PREVIOUS;
+      resetServerEnvCache();
+
+      const customRequestId = "req-jwks-hs256-check-001";
+      const response = await jwksRouteGet(
+        new Request("http://localhost:3000/.well-known/jwks.json", {
+          headers: { [REQUEST_ID_HEADER]: customRequestId },
+        })
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(
+        "application/jwk-set+json; charset=utf-8"
+      );
+      expect(response.headers.get("cache-control")).toBe(
+        "public, max-age=300, stale-while-revalidate=60"
+      );
+      expect(response.headers.get("x-request-id")).toBe(customRequestId);
+
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).toEqual({ keys: [] });
+      expect("ok" in body).toBe(false);
+      expect("data" in body).toBe(false);
+
+      // 校验门户 SDK 转导出 JWKS 与签发状态工具可用
+      expect(typeof serverSdk.getPortalPublicJwks).toBe("function");
+      expect(typeof serverSdk.getJwtSigningStatus).toBe("function");
+      expect(typeof serverSdk.verifyPortalAccessTokenWithJwks).toBe("function");
+      expect(typeof serverSdk.createPortalJwksVerifier).toBe("function");
+
+      const status = await serverSdk.getJwtSigningStatus();
+      expect(status.mode).toBe("hs256");
+      expect(status.alg).toBe("HS256");
+      expect(status.activeKid).toBeNull();
+      expect(status.jwksEnabled).toBe(false);
+    } finally {
+      restoreJwtEnv(envSnapshot);
+    }
+  });
+
+  it("HS256 双密钥轮换（JWT_SECRET_PREVIOUS）应端到端通过门户 Edge middleware 与 getAuthenticatedUser", async () => {
+    await ensureDatabaseReady();
+    const envSnapshot = snapshotJwtEnv();
+
+    try {
+      delete process.env.JWT_PRIVATE_KEY;
+      delete process.env.JWT_PUBLIC_KEYS_PREVIOUS;
+      delete process.env.JWT_KEY_ID;
+      delete process.env.JWT_SIGNING_ALG;
+      delete process.env.JWT_SECRET_PREVIOUS;
+
+      const oldSecret =
+        "portal-hs256-rotation-old-secret-key-at-least-32-bytes-001";
+      const newSecret =
+        "portal-hs256-rotation-new-secret-key-at-least-32-bytes-002";
+      process.env.JWT_SECRET = oldSecret;
+      resetServerEnvCache();
+
+      const rotationUserId = uuidv7();
+      await db.insert(users).values({
+        id: rotationUserId,
+        email: `hs256-rotate-${rotationUserId}@gmail.com`,
+        passwordHash: await hashPassword("RotatePass#2026"),
+        displayName: "HS256 轮换测试用户",
+        status: "active",
+      });
+
+      const oldSigned = await signSessionToken({
+        userId: rotationUserId,
+        sessionVersion: 1,
+      });
+      await sessionRepository.createSession({
+        id: oldSigned.jti,
+        userId: rotationUserId,
+        sessionVersion: 1,
+        ipAddress: "127.0.0.1",
+        expiresInSeconds: oldSigned.expiresInSeconds,
+      });
+
+      // 切换主密钥并将旧密钥挂入 JWT_SECRET_PREVIOUS
+      process.env.JWT_SECRET = newSecret;
+      process.env.JWT_SECRET_PREVIOUS = oldSecret;
+      resetServerEnvCache();
+
+      const cookieName = getAuthCookieName();
+
+      // 1. 旧密钥签发的令牌在轮换窗口期必须通过 Edge middleware 放行与 getAuthenticatedUser
+      const oldMwRes = await middleware(
+        new NextRequest("http://localhost:3000/dashboard", {
+          headers: { cookie: `${cookieName}=${oldSigned.token}` },
+        })
+      );
+      expect(oldMwRes.status).toBe(200);
+      expect(oldMwRes.headers.get("location")).toBeNull();
+
+      const oldAuthUser = await getAuthenticatedUser(oldSigned.token);
+      expect(oldAuthUser?.id).toBe(rotationUserId);
+
+      // 2. 新密钥签发的新令牌同样正常通过
+      const newSigned = await signSessionToken({
+        userId: rotationUserId,
+        sessionVersion: 1,
+      });
+      await sessionRepository.createSession({
+        id: newSigned.jti,
+        userId: rotationUserId,
+        sessionVersion: 1,
+        ipAddress: "127.0.0.1",
+        expiresInSeconds: newSigned.expiresInSeconds,
+      });
+
+      const newMwRes = await middleware(
+        new NextRequest("http://localhost:3000/dashboard", {
+          headers: { cookie: `${cookieName}=${newSigned.token}` },
+        })
+      );
+      expect(newMwRes.status).toBe(200);
+      expect(newMwRes.headers.get("location")).toBeNull();
+
+      const newAuthUser = await getAuthenticatedUser(newSigned.token);
+      expect(newAuthUser?.id).toBe(rotationUserId);
+
+      // 3. 下线旧密钥后，旧令牌被 Edge middleware 拦截且 getAuthenticatedUser 返回 null，新令牌不受影响
+      delete process.env.JWT_SECRET_PREVIOUS;
+      resetServerEnvCache();
+
+      const retiredMwRes = await middleware(
+        new NextRequest("http://localhost:3000/dashboard", {
+          headers: { cookie: `${cookieName}=${oldSigned.token}` },
+        })
+      );
+      expect(retiredMwRes.status).toBe(302);
+      expect(retiredMwRes.headers.get("location")).toBe(
+        "http://localhost:3000/login"
+      );
+      await expect(getAuthenticatedUser(oldSigned.token)).resolves.toBeNull();
+
+      const stillValidUser = await getAuthenticatedUser(newSigned.token);
+      expect(stillValidUser?.id).toBe(rotationUserId);
+    } finally {
+      restoreJwtEnv(envSnapshot);
+    }
+  });
+
+  it("非对称 EdDSA 模式下登录签发带 kid 令牌、Edge middleware 放行、JWKS 端点脱敏暴露公钥并完成离线验签", async () => {
+    await ensureDatabaseReady();
+    const envSnapshot = snapshotJwtEnv();
+
+    try {
+      const currentPair = generateKeyPairSync("ed25519");
+      const previousPair = generateKeyPairSync("ed25519");
+      const currentPrivatePem = currentPair.privateKey
+        .export({ type: "pkcs8", format: "pem" })
+        .toString();
+      const previousPublicPem = previousPair.publicKey
+        .export({ type: "spki", format: "pem" })
+        .toString();
+      const activeKid = "portal-ed25519-2026-v1";
+
+      process.env.JWT_PRIVATE_KEY = currentPrivatePem;
+      process.env.JWT_KEY_ID = activeKid;
+      process.env.JWT_SIGNING_ALG = "EdDSA";
+      process.env.JWT_PUBLIC_KEYS_PREVIOUS = previousPublicPem;
+      delete process.env.JWT_SECRET_PREVIOUS;
+      resetServerEnvCache();
+
+      const edUserId = uuidv7();
+      const edEmail = `eddsa-login-${edUserId}@gmail.com`;
+      const edPassword = "EdDsaLogin#2026";
+      await db.insert(users).values({
+        id: edUserId,
+        email: edEmail,
+        passwordHash: await hashPassword(edPassword),
+        displayName: "EdDSA 端到端验证用户",
+        status: "active",
+      });
+
+      // 1. 真实走 POST /api/auth/login 登录接口签发带 kid 的 EdDSA 会话 Cookie
+      const loginReq = new NextRequest("http://localhost:3000/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:3000",
+          "x-forwarded-for": "198.51.100.77",
+        },
+        body: JSON.stringify({ email: edEmail, password: edPassword }),
+      });
+      const loginRes = await loginRoutePost(loginReq, undefined);
+      expect(loginRes.status).toBe(200);
+
+      const cookieName = getAuthCookieName();
+      const sessionToken = loginRes.cookies.get(cookieName)?.value;
+      expect(sessionToken).toBeTruthy();
+
+      const protectedHeader = JSON.parse(
+        Buffer.from(sessionToken!.split(".")[0], "base64url").toString("utf8")
+      ) as { alg?: string; kid?: string };
+      expect(protectedHeader.alg).toBe("EdDSA");
+      expect(protectedHeader.kid).toBe(activeKid);
+
+      // 2. 携带真实 EdDSA Cookie 通过门户 Edge middleware 放行 /dashboard，且服务端鉴权成功
+      const mwRes = await middleware(
+        new NextRequest("http://localhost:3000/dashboard", {
+          headers: { cookie: `${cookieName}=${sessionToken}` },
+        })
+      );
+      expect(mwRes.status).toBe(200);
+      expect(mwRes.headers.get("location")).toBeNull();
+
+      const authUser = await getAuthenticatedUser(sessionToken);
+      expect(authUser?.id).toBe(edUserId);
+
+      // 3. 请求 GET /.well-known/jwks.json 获取标准 RFC 7517 公钥集并严格断言零私有字段
+      const reqId = "req-jwks-eddsa-e2e-001";
+      const jwksRes = await jwksRouteGet(
+        new Request("http://localhost:3000/.well-known/jwks.json", {
+          headers: { [REQUEST_ID_HEADER]: reqId },
+        })
+      );
+      expect(jwksRes.status).toBe(200);
+      expect(jwksRes.headers.get("content-type")).toBe(
+        "application/jwk-set+json; charset=utf-8"
+      );
+      expect(jwksRes.headers.get("cache-control")).toBe(
+        "public, max-age=300, stale-while-revalidate=60"
+      );
+      expect(jwksRes.headers.get("x-request-id")).toBe(reqId);
+
+      const jwksBody = (await jwksRes.json()) as {
+        keys: Array<Record<string, unknown>>;
+        ok?: unknown;
+        data?: unknown;
+      };
+      expect("ok" in jwksBody).toBe(false);
+      expect("data" in jwksBody).toBe(false);
+      expect(Array.isArray(jwksBody.keys)).toBe(true);
+      expect(jwksBody.keys.length).toBe(2);
+
+      const activeKey = jwksBody.keys.find((item) => item.kid === activeKid);
+      expect(activeKey).toBeDefined();
+      expect(activeKey?.kty).toBe("OKP");
+      expect(activeKey?.crv).toBe("Ed25519");
+      expect(activeKey?.alg).toBe("EdDSA");
+      expect(activeKey?.use).toBe("sig");
+      expect(typeof activeKey?.x).toBe("string");
+
+      const forbiddenPrivateFields = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+      for (const jwk of jwksBody.keys) {
+        for (const field of forbiddenPrivateFields) {
+          expect(
+            field in jwk,
+            `JWKS 公开端点严禁泄露私钥/对称字段 ${field}`
+          ).toBe(false);
+        }
+      }
+
+      // 4. 下游使用 verifyPortalAccessTokenWithJwks 与 SDK 验签器对真实登录令牌离线验签通过
+      const offlineVerified = await verifyPortalAccessTokenWithJwks({
+        token: sessionToken!,
+        jwks: jwksBody,
+      });
+      expect(offlineVerified).not.toBeNull();
+      expect(offlineVerified?.sub).toBe(edUserId);
+      expect(offlineVerified?.ver).toBe(1);
+
+      const sdkVerifier = serverSdk.createPortalJwksVerifier({
+        jwks: jwksBody,
+      });
+      const sdkVerified = await sdkVerifier(sessionToken!);
+      expect(sdkVerified?.sub).toBe(edUserId);
+      expect(sdkVerified?.jti).toBe(offlineVerified?.jti);
+
+      const signingStatus = await serverSdk.getJwtSigningStatus();
+      expect(signingStatus).toEqual({
+        mode: "asymmetric",
+        alg: "EdDSA",
+        activeKid,
+        previousSymmetricCount: 1,
+        previousAsymmetricCount: 1,
+        jwksEnabled: true,
+      });
+    } finally {
+      restoreJwtEnv(envSnapshot);
     }
   });
 });

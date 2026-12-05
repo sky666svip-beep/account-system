@@ -3,6 +3,10 @@ import path from "node:path";
 import { defineConfig, devices, type PlaywrightTestConfig } from "@playwright/test";
 import { config as loadEnv } from "dotenv";
 
+// 在加载本地 .env.local / .env 前记录外部是否显式传入了非对称私钥与对称密钥
+const hasExternalJwtPrivateKey = Boolean(process.env.JWT_PRIVATE_KEY?.trim());
+const hasExternalJwtSecret = Boolean(process.env.JWT_SECRET?.trim());
+
 // 优先保留外部显式注入的环境变量，仅回退补齐本地 .env.local / .env（不覆盖已有键值）
 const workspaceRoot = process.cwd();
 const envLocalPath = path.join(workspaceRoot, ".env.local");
@@ -12,6 +16,13 @@ if (existsSync(envLocalPath)) {
 }
 if (existsSync(envDefaultPath)) {
   loadEnv({ path: envDefaultPath, override: false });
+}
+
+// 外部启用纯非对称模式（已传 JWT_PRIVATE_KEY 且未显式传 JWT_SECRET）时，阻断 .env.local/.env 回退注入 JWT_SECRET
+const isPureExternalAsymmetricPortalMode =
+  hasExternalJwtPrivateKey && !hasExternalJwtSecret;
+if (isPureExternalAsymmetricPortalMode) {
+  process.env.JWT_SECRET = "";
 }
 
 function normalizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -52,6 +63,7 @@ const useStandalone = isTruthyFlag(process.env.E2E_USE_STANDALONE);
 const serverMode = process.env.E2E_SERVER_MODE?.trim().toLowerCase() || "";
 
 function buildServerEnv(
+  appName: "portal" | "admin",
   port: string,
   isProductionServer: boolean
 ): Record<string, string> {
@@ -60,6 +72,10 @@ function buildServerEnv(
     if (value !== undefined) {
       env[key] = value;
     }
+  }
+  // 完整透传外部注入的非对称/轮换可选变量（严禁用硬编码默认值覆盖）；纯非对称模式不给 portal 注入回退 JWT_SECRET
+  if (appName === "portal" && isPureExternalAsymmetricPortalMode) {
+    env.JWT_SECRET = "";
   }
   env.PORT = port;
   // 必须使用 0.0.0.0（与生产 Dockerfile 一致），避免 Next.js 15 Standalone 将 127.0.0.1 归一化为 localhost 导致跨 Host 302 触发严格 CSP 拦截
@@ -153,7 +169,7 @@ function buildWebServers(): PlaywrightTestConfig["webServer"] {
       timeout: 120_000,
       stdout: "pipe",
       stderr: "pipe",
-      env: buildServerEnv(portalPort, isProductionServer),
+      env: buildServerEnv("portal", portalPort, isProductionServer),
     },
     {
       command: adminCommand,
@@ -162,7 +178,7 @@ function buildWebServers(): PlaywrightTestConfig["webServer"] {
       timeout: 120_000,
       stdout: "pipe",
       stderr: "pipe",
-      env: buildServerEnv(adminPort, isProductionServer),
+      env: buildServerEnv("admin", adminPort, isProductionServer),
     },
   ];
 }

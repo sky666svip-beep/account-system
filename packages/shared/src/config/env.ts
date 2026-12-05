@@ -92,6 +92,12 @@ const serverEnvSchema = z.object({
     .trim()
     .regex(EXPIRES_IN_PATTERN, "ADMIN_JWT_EXPIRES_IN 格式无效")
     .default("12h"),
+  JWT_SIGNING_ALG: z
+    .enum(["HS256", "EdDSA", "RS256"], {
+      error: "JWT_SIGNING_ALG 仅支持 HS256、EdDSA 或 RS256",
+    })
+    .optional(),
+  JWT_ISSUER: z.string().trim().min(1).optional(),
   CACHE_KEY_PREFIX: z
     .string()
     .trim()
@@ -130,6 +136,7 @@ const serverEnvSchema = z.object({
     .max(3650)
     .default(30),
   METRICS_BEARER_TOKEN: z.string().trim().min(1).optional(),
+  METRICS_BEARER_TOKEN_PREVIOUS: z.string().trim().min(1).optional(),
 });
 
 export type ServerEnv = Readonly<z.infer<typeof serverEnvSchema>>;
@@ -148,6 +155,8 @@ function computeEnvFingerprint(envSource: NodeJS.ProcessEnv): string {
     envSource.ADMIN_SESSION_COOKIE_NAME ?? "",
     envSource.JWT_EXPIRES_IN ?? "",
     envSource.ADMIN_JWT_EXPIRES_IN ?? "",
+    envSource.JWT_SIGNING_ALG ?? "",
+    envSource.JWT_ISSUER ?? "",
     envSource.CACHE_KEY_PREFIX ?? "",
     envSource.DB_POOL_MAX ?? "",
     envSource.DB_PREPARE ?? "",
@@ -161,6 +170,7 @@ function computeEnvFingerprint(envSource: NodeJS.ProcessEnv): string {
     envSource.WEBHOOK_ALLOW_PRIVATE_URLS ?? "",
     envSource.WEBHOOK_DELIVERY_RETENTION_DAYS ?? "",
     envSource.METRICS_BEARER_TOKEN ?? "",
+    envSource.METRICS_BEARER_TOKEN_PREVIOUS ?? "",
   ].join("|");
 }
 
@@ -178,6 +188,8 @@ function buildServerEnvInput(envSource: NodeJS.ProcessEnv) {
     ),
     JWT_EXPIRES_IN: emptyToUndefined(envSource.JWT_EXPIRES_IN),
     ADMIN_JWT_EXPIRES_IN: emptyToUndefined(envSource.ADMIN_JWT_EXPIRES_IN),
+    JWT_SIGNING_ALG: emptyToUndefined(envSource.JWT_SIGNING_ALG),
+    JWT_ISSUER: emptyToUndefined(envSource.JWT_ISSUER),
     CACHE_KEY_PREFIX:
       emptyToUndefined(envSource.CACHE_KEY_PREFIX)?.replace(/^:+|:+$/g, "") ||
       "acct",
@@ -204,6 +216,9 @@ function buildServerEnvInput(envSource: NodeJS.ProcessEnv) {
       envSource.WEBHOOK_DELIVERY_RETENTION_DAYS
     ),
     METRICS_BEARER_TOKEN: emptyToUndefined(envSource.METRICS_BEARER_TOKEN),
+    METRICS_BEARER_TOKEN_PREVIOUS: emptyToUndefined(
+      envSource.METRICS_BEARER_TOKEN_PREVIOUS
+    ),
   };
 }
 

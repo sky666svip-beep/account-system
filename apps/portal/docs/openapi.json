@@ -130,6 +130,27 @@
         }
       }
     },
+    "/.well-known/jwks.json": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "RFC 7517 门户公开 JWKS 公钥发现端点",
+        "description": "遵循 RFC 7517 标准直接输出 { \"keys\": [...] }（不包裹 { ok, data }），响应头固定为 Content-Type: application/jwk-set+json; charset=utf-8。默认纯 HS256 模式下严格返回空公钥集合 keys: []（零对称密钥泄露）；启用非对称模式（JWT_PRIVATE_KEY，支持 EdDSA / RS256）后返回当前及轮换旧公钥集合（严格剥离 d/p/q/dp/dq/qi/oth/k 等私钥字段），供下游各语言 OIDC/JWKS 客户端直连执行离线验签。",
+        "responses": {
+          "200": {
+            "description": "RFC 7517 标准公开 JWKS 集合（默认 HS256 返回空 keys: []，非对称模式返回公开验签公钥集）",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" },
+              "Cache-Control": { "$ref": "#/components/headers/JwksCacheControl" }
+            },
+            "content": {
+              "application/jwk-set+json": {
+                "schema": { "$ref": "#/components/schemas/PortalPublicJwks" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/send-code": {
       "post": {
         "tags": ["Auth"],
@@ -754,6 +775,13 @@
       "NoStore": {
         "description": "禁止代理或浏览器缓存敏感接口响应",
         "schema": { "type": "string", "example": "no-store" }
+      },
+      "JwksCacheControl": {
+        "description": "允许网关与下游微服务短暂缓存公开 JWKS 公钥发现响应",
+        "schema": {
+          "type": "string",
+          "example": "public, max-age=300, stale-while-revalidate=60"
+        }
       },
       "RetryAfter": {
         "description": "触发限流或冷却后建议重试等待秒数",
@@ -1495,6 +1523,59 @@
                 "description": "下一页 Base64url Keyset 游标（无更多记录时为 null）"
               }
             }
+          }
+        }
+      },
+      "PortalPublicJwk": {
+        "type": "object",
+        "description": "RFC 7517 门户非对称验签公开 JWK（严格白名单脱敏，零 d/p/q/dp/dq/qi/oth/k 私钥或对称字段）",
+        "required": ["kty", "use", "alg", "kid"],
+        "properties": {
+          "kty": {
+            "type": "string",
+            "enum": ["OKP", "RSA"],
+            "description": "密钥类型（Ed25519 为 OKP，RS256 为 RSA）"
+          },
+          "use": {
+            "const": "sig",
+            "description": "密钥用途（固定为数字签名 sig）"
+          },
+          "alg": {
+            "type": "string",
+            "enum": ["EdDSA", "RS256"],
+            "description": "JWS 非对称签名算法"
+          },
+          "kid": {
+            "type": "string",
+            "description": "密钥唯一标识（显式 JWT_KEY_ID 或 RFC 7638 SHA-256 JWK Thumbprint）"
+          },
+          "crv": {
+            "type": "string",
+            "enum": ["Ed25519"],
+            "description": "椭圆曲线名称（OKP / EdDSA 公钥字段）"
+          },
+          "x": {
+            "type": "string",
+            "description": "Base64url 编码的 Ed25519 公钥参数（OKP / EdDSA 公钥字段）"
+          },
+          "n": {
+            "type": "string",
+            "description": "Base64url 编码的 RSA 模数（RSA / RS256 公钥字段）"
+          },
+          "e": {
+            "type": "string",
+            "description": "Base64url 编码的 RSA 公钥指数（RSA / RS256 公钥字段）"
+          }
+        }
+      },
+      "PortalPublicJwks": {
+        "type": "object",
+        "description": "RFC 7517 标准门户公开 JWKS 集合（无 { ok, data } 包装；默认纯 HS256 返回空数组 keys: []，非对称模式返回当前及轮换旧公钥）",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PortalPublicJwk" }
           }
         }
       }

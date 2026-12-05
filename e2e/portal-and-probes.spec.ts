@@ -1,5 +1,10 @@
 import { expect, test } from "@playwright/test";
 import {
+  parseSecretList,
+  verifyPortalAccessTokenWithJwks,
+  type PortalPublicJwks,
+} from "../packages/shared/src/auth/jwt";
+import {
   ADMIN_URL,
   DEMO_USER_EMAIL,
   DEMO_USER_PASSWORD,
@@ -7,8 +12,19 @@ import {
   attachRuntimeErrorCollector,
 } from "./helpers";
 
-test.describe("双端云原生探针、Prometheus 指标与门户核心浏览器体验", () => {
-  test("双端 /api/live 与 /api/ready 探针均正常就绪，且 /api/metrics 严格遵循 Bearer 鉴权契约", async ({
+const FORBIDDEN_PRIVATE_JWK_FIELDS = [
+  "d",
+  "p",
+  "q",
+  "dp",
+  "dq",
+  "qi",
+  "oth",
+  "k",
+] as const;
+
+test.describe("双端云原生探针、Prometheus 指标、JWKS 发现与门户核心浏览器体验", () => {
+  test("双端 /api/live 与 /api/ready 探针均正常就绪，/api/metrics 遵循轮换鉴权，且门户 /.well-known/jwks.json 符合契约", async ({
     request,
   }) => {
     const targets = [
@@ -17,6 +33,9 @@ test.describe("双端云原生探针、Prometheus 指标与门户核心浏览器
     ] as const;
 
     const metricsToken = process.env.METRICS_BEARER_TOKEN?.trim() || "";
+    const previousMetricsTokens = parseSecretList(
+      process.env.METRICS_BEARER_TOKEN_PREVIOUS
+    );
 
     for (const target of targets) {
       // 1. 存活探针 /api/live（零外部依赖，返回 200 alive）
@@ -83,12 +102,76 @@ test.describe("双端云原生探针、Prometheus 指标与门户核心浏览器
         const metricsText = await okMetricsRes.text();
         expect(metricsText).toContain("http_requests_total");
         expect(metricsText).toContain("http_request_duration_seconds");
+
+        // 同时配置轮换旧令牌时，校验旧令牌访问双端 /api/metrics 均平滑放行
+        for (const prevToken of previousMetricsTokens) {
+          const prevMetricsRes = await request.get(
+            `${target.baseUrl}/api/metrics`,
+            {
+              headers: {
+                Authorization: `Bearer ${prevToken}`,
+              },
+            }
+          );
+          expect(
+            prevMetricsRes.status(),
+            `${target.name} /api/metrics 使用轮换旧令牌应返回 200`
+          ).toBe(200);
+          expect(prevMetricsRes.headers()["content-type"]).toContain(
+            "text/plain"
+          );
+          const prevMetricsText = await prevMetricsRes.text();
+          expect(prevMetricsText).toContain("http_requests_total");
+        }
+      }
+    }
+
+    // 4. 门户 JWKS 公钥发现端点 /.well-known/jwks.json 契约校验
+    const jwksRes = await request.get(`${PORTAL_URL}/.well-known/jwks.json`);
+    expect(jwksRes.status(), "门户 /.well-known/jwks.json 应返回 200").toBe(200);
+    expect(jwksRes.headers()["content-type"]).toContain(
+      "application/jwk-set+json"
+    );
+    expect(jwksRes.headers()["cache-control"]).toContain("public");
+    expect(jwksRes.headers()["x-request-id"]).toBeTruthy();
+
+    const jwksJson = (await jwksRes.json()) as {
+      keys?: Array<Record<string, unknown>>;
+    };
+    expect(Array.isArray(jwksJson.keys)).toBe(true);
+    const jwkList = jwksJson.keys ?? [];
+
+    const hasPrivateKey = Boolean(process.env.JWT_PRIVATE_KEY?.trim());
+    if (!hasPrivateKey) {
+      expect(
+        jwkList.length,
+        "未配置 JWT_PRIVATE_KEY 时 /.well-known/jwks.json 应返回空 keys 数组"
+      ).toBe(0);
+    } else {
+      expect(
+        jwkList.length,
+        "配置 JWT_PRIVATE_KEY 时 /.well-known/jwks.json 应至少暴露 1 把签名公钥"
+      ).toBeGreaterThanOrEqual(1);
+
+      for (const jwk of jwkList) {
+        expect(jwk.use).toBe("sig");
+        expect(typeof jwk.kid === "string" && jwk.kid.trim().length > 0).toBe(
+          true
+        );
+        for (const forbiddenField of FORBIDDEN_PRIVATE_JWK_FIELDS) {
+          expect(
+            Object.prototype.hasOwnProperty.call(jwk, forbiddenField),
+            `JWKS 公开条目严禁包含私钥或对称字段 ${forbiddenField}`
+          ).toBe(false);
+          expect(jwk[forbiddenField]).toBeUndefined();
+        }
       }
     }
   });
 
   test("门户真浏览器登录、/dashboard 与 /dashboard/security 巡检、明暗主题与中英文刷新无闪烁且 0 错误", async ({
     page,
+    request,
   }) => {
     const errorCollector = attachRuntimeErrorCollector(page);
 
@@ -103,6 +186,42 @@ test.describe("双端云原生探针、Prometheus 指标与门户核心浏览器
       page.getByRole("heading", { level: 1, name: /账户信息|Account Information/ })
     ).toBeVisible();
     await expect(page.getByText(DEMO_USER_EMAIL).first()).toBeVisible();
+
+    // 1.5 非对称模式下使用 /.well-known/jwks.json 对真实浏览器登录签发的会话令牌执行离线验签
+    if (process.env.JWT_PRIVATE_KEY?.trim()) {
+      const sessionCookieName =
+        process.env.SESSION_COOKIE_NAME?.trim() || "portal_session";
+      const portalCookies = await page.context().cookies(PORTAL_URL);
+      const sessionCookie = portalCookies.find(
+        (cookie) => cookie.name === sessionCookieName
+      );
+      expect(
+        sessionCookie?.value,
+        `应能读取门户会话 Cookie（${sessionCookieName}）`
+      ).toBeTruthy();
+
+      const jwksRes = await request.get(`${PORTAL_URL}/.well-known/jwks.json`);
+      expect(jwksRes.status()).toBe(200);
+      const jwksPayload = (await jwksRes.json()) as PortalPublicJwks;
+      expect(Array.isArray(jwksPayload.keys)).toBe(true);
+      expect(jwksPayload.keys.length).toBeGreaterThanOrEqual(1);
+
+      const configuredIssuer = process.env.JWT_ISSUER?.trim() || undefined;
+      const verified = await verifyPortalAccessTokenWithJwks({
+        token: sessionCookie!.value,
+        jwks: jwksPayload,
+        audience: "portal",
+        ...(configuredIssuer ? { issuer: configuredIssuer } : {}),
+      });
+      expect(
+        verified,
+        "非对称模式下浏览器登录签发的门户令牌应能被 /.well-known/jwks.json 离线验签通过"
+      ).not.toBeNull();
+      expect(verified?.sub).toBeTruthy();
+      expect(typeof verified?.ver).toBe("number");
+      expect(verified?.ver).toBeGreaterThanOrEqual(1);
+      expect(verified?.jti).toBeTruthy();
+    }
 
     // 2. 访问安全中心 /dashboard/security
     await page.goto(`${PORTAL_URL}/dashboard/security`, {

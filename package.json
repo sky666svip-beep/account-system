@@ -18,6 +18,8 @@
     "test": "pnpm -r --if-present test",
     "test:e2e": "playwright test",
     "webhook:worker": "tsx packages/shared/src/webhooks/worker.ts",
+    "webhook:reencrypt": "tsx packages/shared/src/webhooks/reencrypt.ts",
+    "keys:generate": "node scripts/generate-jwt-keys.mjs",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx packages/shared/src/db/migrate.ts",
     "db:push": "drizzle-kit push",

@@ -5,7 +5,10 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
-import { isWeakOrPlaceholderSecret } from "../auth/jwt";
+import {
+  isWeakOrPlaceholderSecret,
+  parseSecretList,
+} from "../auth/jwt";
 
 /** Webhook 密钥固定前缀 */
 export const WEBHOOK_SECRET_PREFIX = "whsec_";
@@ -23,6 +26,13 @@ const HEX_SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 export interface GeneratedWebhookSecret {
   secret: string;
   secretPrefix: string;
+}
+
+/** Webhook 密文解密结果元数据（用于判断是否命中历史旧密钥并驱动离线重加密） */
+export interface DecryptWebhookSecretResult {
+  plaintext: string;
+  usedPreviousKey: boolean;
+  keyIndex: number;
 }
 
 export interface VerifyWebhookSignatureParams {
@@ -137,12 +147,42 @@ export function encryptWebhookSecret(
 }
 
 /**
- * 解密 AES-256-GCM Webhook 密文；格式错误、密文或认证标签被篡改时立即抛错拒绝
+ * 派生 Webhook 解密密钥环（32 字节 AES-256-GCM 密钥列表，主密钥在前）：
+ * - 索引 0 为当前主密钥（deriveWebhookEncryptionKey）
+ * - 后续依次解析逗号分隔的 WEBHOOK_ENCRYPTION_KEY_PREVIOUS 派生并按密钥指纹去重
  */
-export function decryptWebhookSecret(
+export function deriveWebhookDecryptionKeys(
+  env: NodeJS.ProcessEnv = process.env
+): Buffer[] {
+  const primaryKey = deriveWebhookEncryptionKey(env);
+  const seen = new Set<string>([primaryKey.toString("hex")]);
+  const keys: Buffer[] = [primaryKey];
+
+  const previousMaterials = parseSecretList(env.WEBHOOK_ENCRYPTION_KEY_PREVIOUS);
+  for (const material of previousMaterials) {
+    const derived = createHmac("sha256", material)
+      .update(WEBHOOK_KEY_DERIVATION_CONTEXT, "utf8")
+      .digest();
+    const hex = derived.toString("hex");
+    if (seen.has(hex)) {
+      continue;
+    }
+    seen.add(hex);
+    keys.push(derived);
+  }
+
+  return keys;
+}
+
+/**
+ * 解密 AES-256-GCM Webhook 密文并返回命中密钥索引元数据：
+ * - 优先使用当前主密钥解密，认证失败后再依次回退历史旧密钥
+ * - 密文结构非法或全部密钥均认证失败时立即抛错拒绝
+ */
+export function decryptWebhookSecretWithMetadata(
   encrypted: string,
   env: NodeJS.ProcessEnv = process.env
-): string {
+): DecryptWebhookSecretResult {
   const trimmed = encrypted.trim();
   const prefix = `${AES_GCM_VERSION}:`;
   if (!trimmed.startsWith(prefix)) {
@@ -167,17 +207,41 @@ export function decryptWebhookSecret(
     throw new Error("Webhook 密文参数长度无效");
   }
 
-  const key = deriveWebhookEncryptionKey(env);
-  const decipher = createDecipheriv("aes-256-gcm", key, iv, {
-    authTagLength: AES_GCM_AUTH_TAG_BYTES,
-  });
-  decipher.setAuthTag(authTag);
+  const keys = deriveWebhookDecryptionKeys(env);
+  for (let keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", keys[keyIndex], iv, {
+        authTagLength: AES_GCM_AUTH_TAG_BYTES,
+      });
+      decipher.setAuthTag(authTag);
 
-  const decrypted = Buffer.concat([
-    decipher.update(ciphertext),
-    decipher.final(),
-  ]);
-  return decrypted.toString("utf8");
+      const decrypted = Buffer.concat([
+        decipher.update(ciphertext),
+        decipher.final(),
+      ]);
+      return {
+        plaintext: decrypted.toString("utf8"),
+        usedPreviousKey: keyIndex > 0,
+        keyIndex,
+      };
+    } catch {
+      // 认证标签不匹配时继续尝试密钥环中的下一把旧密钥
+    }
+  }
+
+  throw new Error(
+    "Webhook 密文解密失败：当前主密钥及全部历史密钥均无法通过 AES-256-GCM 认证校验"
+  );
+}
+
+/**
+ * 解密 AES-256-GCM Webhook 密文（向后兼容签名，自动支持 WEBHOOK_ENCRYPTION_KEY_PREVIOUS 零停机轮换回退）
+ */
+export function decryptWebhookSecret(
+  encrypted: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  return decryptWebhookSecretWithMetadata(encrypted, env).plaintext;
 }
 
 /**

@@ -2,8 +2,17 @@ import { cookies } from "next/headers";
 import type { NextRequest } from "next/server";
 import { PORTAL_BRAND } from "@/lib/config/portal";
 import {
+  createPortalJwksVerifier,
   getAuthCookieName,
+  getJwtSigningStatus,
+  getPortalPublicJwks,
+  verifyPortalAccessTokenWithJwks,
   verifySessionToken,
+  type JwtSigningStatus,
+  type PortalJwksVerifierConfig,
+  type PortalPublicJwk,
+  type PortalPublicJwks,
+  type VerifyPortalAccessTokenWithJwksParams,
 } from "@account-system/shared/auth/jwt";
 import { buildCacheKey } from "@account-system/shared/cache";
 import {
@@ -90,21 +99,30 @@ export {
   buildCacheKey,
   createAuthApiHandler,
   createCacheWebhookReplayStore,
+  createPortalJwksVerifier,
   createPublicApiHandler,
   decodeKeysetCursor,
   dispatchAccountEvent,
   encodeKeysetCursor,
   getAuthCookieName,
+  getJwtSigningStatus,
+  getPortalPublicJwks,
   logger,
   parseJsonBody,
   parseQueryParams,
   parseUuidPathParam,
   recordAuthEventMetric,
+  verifyPortalAccessTokenWithJwks,
   verifySessionToken,
   verifyWebhookDelivery,
   verifyWebhookSignature,
   type AuthenticatedUser,
+  type JwtSigningStatus,
+  type PortalJwksVerifierConfig,
+  type PortalPublicJwk,
+  type PortalPublicJwks,
   type RecordAuditLogInput,
+  type VerifyPortalAccessTokenWithJwksParams,
   type VerifyWebhookDeliveryParams,
   type WebhookReplayStore,
 };

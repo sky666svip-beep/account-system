@@ -13,6 +13,9 @@ import { ADMIN_ROLES } from "@account-system/shared/validations";
 /** 管理员 JWT 签名密钥环境变量名（与门户 JWT_SECRET 严格隔离） */
 export const ADMIN_JWT_SECRET_ENV_KEY = "ADMIN_JWT_SECRET";
 
+/** 管理员 JWT 历史轮换密钥环境变量名（逗号分隔，仅用于零停机验签过渡） */
+export const ADMIN_JWT_SECRET_PREVIOUS_ENV_KEY = "ADMIN_JWT_SECRET_PREVIOUS";
+
 /** 管理员 JWT 有效期环境变量名与默认值（默认 12 小时） */
 export const ADMIN_JWT_EXPIRES_IN_ENV_KEY = "ADMIN_JWT_EXPIRES_IN";
 export const ADMIN_JWT_DEFAULT_EXPIRES_IN = "12h";
@@ -66,7 +69,7 @@ export async function signAdminSessionToken(params: {
 
 /**
  * 验签并解析管理后台会话 JWT（纯 Web Crypto 实现，可安全导入 Edge Middleware）
- * - 强制使用 ADMIN_JWT_SECRET
+ * - 强制使用 ADMIN_JWT_SECRET 主密钥及可选 ADMIN_JWT_SECRET_PREVIOUS 历史轮换密钥（纯 HS256）
  * - 强制要求 aud="admin" 且包含合法 AdminRole
  * - 门户 Token 或任意篡改、过期令牌均静默返回 null
  */
@@ -75,6 +78,7 @@ export async function verifyAdminSessionToken(
 ): Promise<AdminSessionPayload | null> {
   const verified = await verifyJwtToken(token, {
     secretEnvKey: ADMIN_JWT_SECRET_ENV_KEY,
+    previousSecretEnvKey: ADMIN_JWT_SECRET_PREVIOUS_ENV_KEY,
     audience: ADMIN_JWT_AUDIENCE,
     requireRole: true,
   });

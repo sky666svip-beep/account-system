@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
+import { parseSecretList } from "../auth/jwt";
 import { getServerEnv } from "../config/env";
 import {
   REQUEST_ID_HEADER,
@@ -78,12 +79,15 @@ export function createReadinessHandler(
 export interface MetricsHandlerOptions {
   /** 可选自定义令牌环境变量名（默认读取 METRICS_BEARER_TOKEN） */
   tokenEnvKey?: string;
+  /** 可选自定义历史轮换令牌环境变量名（默认读取 METRICS_BEARER_TOKEN_PREVIOUS） */
+  previousTokenEnvKey?: string;
 }
 
 /**
  * 构建受 Bearer 令牌保护的 Prometheus /api/metrics 暴露处理函数：
- * - 未配置 METRICS_BEARER_TOKEN 时直接返回 404，杜绝公网默认裸奔
- * - 使用 crypto.timingSafeEqual 常量时间校验 Authorization: Bearer <token>
+ * - 未配置主 METRICS_BEARER_TOKEN 时直接返回 404，绝不因残留旧令牌而意外暴露
+ * - 支持主令牌与逗号分隔的 METRICS_BEARER_TOKEN_PREVIOUS 零停机轮换
+ * - 对全部候选令牌逐一执行 crypto.timingSafeEqual 常量时间比对，不提前短路泄露命中位置
  */
 export function createMetricsHandler(
   options?: MetricsHandlerOptions
@@ -103,11 +107,30 @@ export function createMetricsHandler(
       });
     }
 
+    const previousRaw = options?.previousTokenEnvKey
+      ? process.env[options.previousTokenEnvKey]
+      : !options?.tokenEnvKey || options.tokenEnvKey === "METRICS_BEARER_TOKEN"
+        ? getServerEnv().METRICS_BEARER_TOKEN_PREVIOUS
+        : undefined;
+
+    const candidateTokens = [
+      expectedToken,
+      ...parseSecretList(previousRaw).filter((item) => item !== expectedToken),
+    ];
+
     const authHeader = request.headers.get("authorization")?.trim() ?? "";
     const matched = BEARER_AUTH_PATTERN.exec(authHeader);
     const providedToken = matched?.[1]?.trim() ?? "";
 
-    if (!providedToken || !safeTokenEquals(providedToken, expectedToken)) {
+    let matchedMask = 0;
+    if (providedToken) {
+      for (const candidate of candidateTokens) {
+        // 全量遍历候选令牌执行常量时间比较，避免提前返回暴露密钥索引
+        matchedMask |= safeTokenEquals(providedToken, candidate) ? 1 : 0;
+      }
+    }
+
+    if (matchedMask === 0) {
       return apiError({
         status: 401,
         code: "UNAUTHORIZED",

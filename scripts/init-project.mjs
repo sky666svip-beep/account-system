@@ -460,7 +460,9 @@ function main() {
       `  后台隔离：adminCookie=${options.adminCookie}, adminLocaleCookie=${options.adminLocaleCookie}\n` +
       `  初始超管：${options.adminEmail.trim().toLowerCase()}（已自动生成随机强密码写入配置文件）\n` +
       `  共享前缀：prefix=${options.prefix}\n` +
-      `  独立密钥：已自动生成双独立 48 字节高熵 JWT 密钥、32 字节 Webhook 加密密钥、32 字节 Metrics 令牌与随机数据库/Redis 密码\n`
+      `  独立密钥：已自动生成双独立 48 字节高熵 JWT 密钥、32 字节 Webhook 加密密钥、32 字节 Metrics 令牌与随机数据库/Redis 密码\n` +
+      `  可选非对称 JWKS：运行 pnpm keys:generate 可生成 EdDSA/RS256 密钥对以开启门户非对称 JWT 与 /.well-known/jwks.json\n` +
+      `  Webhook 轮换重加密：轮换 WEBHOOK_ENCRYPTION_KEY 后，运行 pnpm webhook:reencrypt 可分批幂等离线重加密存量端点密钥\n`
   );
 }
 

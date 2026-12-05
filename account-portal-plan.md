@@ -3,7 +3,7 @@
 > **版本演进说明（`v1.0.0` → `v2.0.0` → `v3.0.0`）**
 > - 本文 **第 1～14 节** 完整保留了项目自 V1 单应用门户演进至 `v1.0.0` 通用账户底座封板期间的第一性原理测算、数据库设计及逐阶段验收基线，便于追溯每项架构决策的演进脉络。
 > - **第 15 节** 记录了 `v2.0.0` pnpm Monorepo 双端架构、配套管理后台与两轮生产安全加固封板基线。
-> - 当前仓库已正式升级并封板为 **`v3.0.0` 企业级 IAM 与通用账户底座**（9 表 / 25 条 B-Tree + 3 条 `pg_trgm` GIN 索引 / Keyset 游标分页 / OWASP 防公式注入流式导出 / 用户批量治理 / 按需 OAuth 2.0 & OIDC / HMAC-SHA256 + SSRF 防护 Webhook 分发体系 / K8s 探针 + Prometheus 指标 / Playwright 跨端真浏览器 E2E 套件）。详情请直接查阅本文 **[第 16 节](#16-v300-百万级检索合规治理oidcwebhook-外部集成与云原生可观测封板说明)** 与权威根目录文档 [`README.md`](./README.md)。
+> - 当前仓库已正式升级并封板为 **`v3.0.0` 企业级 IAM 与通用账户底座**（9 表 / 25 条 B-Tree + 3 条 `pg_trgm` GIN 索引 / Keyset 游标分页 / OWASP 防公式注入流式导出 / 用户批量治理 / 按需 OAuth 2.0 & OIDC / HMAC-SHA256 + SSRF 防护 Webhook 分发体系 / 全链路零停机密钥轮换与可选门户非对称 JWT & JWKS / K8s 探针 + Prometheus 指标 / Playwright 跨端真浏览器 E2E 套件）。详情请直接查阅本文 **[第 16 节](#16-v300-百万级检索合规治理oidcwebhook-外部集成与云原生可观测封板说明)** 与权威根目录文档 [`README.md`](./README.md)。
 
 ## 1. 目标定位与容量第一性原理剖析
 
@@ -513,4 +513,15 @@ V4 不增加任何多余业务功能，聚焦将工程底座升级至**多项目
 2. **Playwright 跨端全自动真浏览器 E2E 套件与双段 CI**：
    - 交付 `playwright.config.ts` 与 `e2e/`（`portal-and-probes.spec.ts`、`admin-governance-and-webhooks.spec.ts`），支持直连已启动服务（`E2E_SKIP_WEBSERVER=1`）、Standalone 生产构建（`E2E_USE_STANDALONE=1`）及自动拉起双端服务，真浏览器端到端实测探针/指标鉴权、明暗/中英文刷新无闪烁 0 错误、后台代建公式载荷用户 → 门户登录 → 批量禁用实时踢出无死循环 → CSV BOM/防公式注入与 JSONL 流式导出 → 本地临时接收端真实 `verifyWebhookSignature` 验签（及未放行私有地址时的 SSRF 拦截）；
    - `.github/workflows/ci.yml` 在 `verify` job 之后扩展独立 `e2e` job（挂载 `postgres:19-alpine` + `redis:7-alpine` 服务容器，运行迁移、种子、Standalone 构建与 `pnpm test:e2e`，失败自动留存 `playwright-report/` 与 `test-results/`）；
-   - `scripts/init-project.mjs` 升级自动生成独立 32 字节 `WEBHOOK_ENCRYPTION_KEY` 与 32 字节 `METRICS_BEARER_TOKEN`，并保持既有 CLI 参数 100% 向后兼容；双端 OpenAPI 3.1.0 契约升级至 `3.0.0`（门户 21 路由 / 22 端点，后台 35 路由 / 40 端点）。
+   - `scripts/init-project.mjs` 升级自动生成独立 32 字节 `WEBHOOK_ENCRYPTION_KEY` 与 32 字节 `METRICS_BEARER_TOKEN`，并保持既有 CLI 参数 100% 向后兼容；双端 OpenAPI 3.1.0 契约升级至 `3.0.0`（门户 22 路由 / 23 端点，后台 35 路由 / 40 端点）。
+
+### 16.5 全链路零停机密钥轮换与可选门户非对称 JWT / JWKS（`v3.0.0` 密钥治理增强）
+
+1. **全链路零停机密钥轮换（`*_PREVIOUS` + `pnpm webhook:reencrypt`）**：
+   - **JWT 密钥轮换**：门户（`JWT_SECRET_PREVIOUS`）与管理后台（`ADMIN_JWT_SECRET_PREVIOUS`）均支持逗号分隔多历史密钥；签发固定使用主密钥，Edge Middleware 与服务端验签按主/旧密钥环平滑回退；`preflight.ts` 同步检查全部历史密钥强度、重复项及双端物理隔离（禁止后台新旧密钥与门户密钥重合）。
+   - **Webhook 静态加密轮换与离线重加密**：`WEBHOOK_ENCRYPTION_KEY_PREVIOUS` 支持在线解密自动回退历史密钥；新增 `pnpm webhook:reencrypt`（`packages/shared/src/webhooks/reencrypt.ts`，支持 `--dry-run` 与 `--batch-size=N`），按主键游标分批扫描 `webhook_endpoints` 并结合原密文乐观锁幂等重加密为当前主密钥，零停机完成密文切换。
+   - **Prometheus 指标令牌轮换**：`createMetricsHandler` 接入 `METRICS_BEARER_TOKEN_PREVIOUS`（仅在主 `METRICS_BEARER_TOKEN` 已配置时生效，对全候选集执行无短路 `timingSafeEqual` 比对），避免采集端切换令牌瞬间触发 401 告警。
+2. **可选门户非对称 JWT（`EdDSA`/`RS256`）与 `/.well-known/jwks.json` 多服务离线验签**：
+   - **零依赖密钥脚手架与纯 Web Crypto 引擎**：新增 `scripts/generate-jwt-keys.mjs`（`pnpm keys:generate`，支持 `--alg=EdDSA|RS256`、`--format=pem|jwk`、`--json`）生成密钥对与 RFC 7638 确定性 `kid`；`packages/shared/src/auth/jwt.ts` 严守零 `node:*` 导入，支持 `JWT_PRIVATE_KEY`、`JWT_PUBLIC_KEYS_PREVIOUS`、`JWT_KEY_ID`、`JWT_SIGNING_ALG`、`JWT_ISSUER`，按 `alg` 严格分流防混淆并支持 `HS256 -> EdDSA/RS256` 平滑迁移与纯非对称模式免配 `JWT_SECRET`（不回退开发占位密钥）。
+   - **RFC 7517 JWKS 端点与离线验签 SDK**：门户新增 `GET /.well-known/jwks.json`（默认纯 HS256 返回 `200` + `{"keys":[]}`；非对称模式返回严格白名单脱敏公钥集、`Content-Type: application/jwk-set+json` 与 `Cache-Control: public, max-age=300, stale-while-revalidate=60`）；门户 SDK 转导出 `getPortalPublicJwks`、`getJwtSigningStatus`、`verifyPortalAccessTokenWithJwks`、`createPortalJwksVerifier`，供下游微服务离线验签并严格拒绝 `HS256`/`none`。
+   - **基础设施与 E2E 同步**：`.env.example`、`docker-compose.yml`（`portal`/`admin`/`webhook-worker` 按需 `${VAR:-}` 透传）与 `scripts/init-project.mjs` 运维指引同步更新；`playwright.config.ts` 无损透传外部轮换/非对称变量且在纯非对称模式下不为门户回退注入 `JWT_SECRET`；`e2e/portal-and-probes.spec.ts` 补齐 `/.well-known/jwks.json` 脱敏/离线验签与 `METRICS_BEARER_TOKEN_PREVIOUS` 轮换实测断言。

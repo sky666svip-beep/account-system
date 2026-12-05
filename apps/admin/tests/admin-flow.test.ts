@@ -59,6 +59,7 @@ import {
 } from "@/lib/i18n";
 import { middleware } from "@/middleware";
 import {
+  ADMIN_JWT_SECRET_PREVIOUS_ENV_KEY,
   getAdminSessionCookieName,
   signAdminSessionToken,
   verifyAdminSessionToken,
@@ -4078,6 +4079,254 @@ describe("管理后台（@account-system/admin）全量后端与跨端治理测�
       await expect(getAuthenticatedAdmin(signed.token)).resolves.toBeNull();
     } finally {
       existsSpy.mockRestore();
+    }
+  });
+
+  it("21. 管理员 JWT 零停机双密钥与逗号分隔多旧密钥轮换、撤除失效及门户密钥隔离回归", async () => {
+    expect(ADMIN_JWT_SECRET_PREVIOUS_ENV_KEY).toBe("ADMIN_JWT_SECRET_PREVIOUS");
+
+    const prevAdminJwtSecret = process.env.ADMIN_JWT_SECRET;
+    const prevAdminJwtSecretPrevious = process.env.ADMIN_JWT_SECRET_PREVIOUS;
+    const prevPortalJwtSecret = process.env.JWT_SECRET;
+    const prevPortalJwtSecretPrevious = process.env.JWT_SECRET_PREVIOUS;
+
+    const adminSecretV1 =
+      "test-admin-rotation-secret-v1-high-entropy-key-111111111111";
+    const adminSecretV2 =
+      "test-admin-rotation-secret-v2-high-entropy-key-222222222222";
+    const adminSecretV3 =
+      "test-admin-rotation-secret-v3-high-entropy-key-333333333333";
+    const portalSecretOld =
+      "test-portal-rotation-secret-old-high-entropy-key-aaaaaaaaaaaa";
+    const portalSecretCurrent =
+      "test-portal-rotation-secret-new-high-entropy-key-bbbbbbbbbbbb";
+
+    try {
+      // 1. 使用初始主密钥 V1 登录签发管理员会话令牌
+      process.env.ADMIN_JWT_SECRET = adminSecretV1;
+      delete process.env.ADMIN_JWT_SECRET_PREVIOUS;
+      resetServerEnvCache();
+
+      const sessionV1 = await loginAsAdmin(
+        DEMO_ADMIN_SEED.email,
+        DEMO_ADMIN_SEED.password,
+        { ip: "10.101.0.1" }
+      );
+      expect((await verifyAdminSessionToken(sessionV1.token))?.aud).toBe(
+        "admin"
+      );
+
+      // 2. 首次轮换至 V2 并将 V1 移入 ADMIN_JWT_SECRET_PREVIOUS，旧令牌平滑通过且新登录使用 V2
+      process.env.ADMIN_JWT_SECRET = adminSecretV2;
+      process.env.ADMIN_JWT_SECRET_PREVIOUS = adminSecretV1;
+      resetServerEnvCache();
+
+      const mwV1Single = await middleware(
+        createAdminRequest("/users", { cookieToken: sessionV1.token })
+      );
+      expect(mwV1Single.status).toBe(200);
+      const meV1Single = await meGet(
+        createAdminRequest("/api/admin/me", { cookieToken: sessionV1.token }),
+        undefined
+      );
+      expect(meV1Single.status).toBe(200);
+      expect((await meV1Single.json()).data.admin.id).toBe(sessionV1.adminId);
+
+      const sessionV2 = await loginAsAdmin(
+        DEMO_ADMIN_SEED.email,
+        DEMO_ADMIN_SEED.password,
+        { ip: "10.101.0.2" }
+      );
+
+      // 3. 二次轮换至 V3，配置逗号分隔多旧密钥（含空白与重复项），V1/V2 均须通过 Edge middleware 与 /api/admin/me
+      process.env.ADMIN_JWT_SECRET = adminSecretV3;
+      process.env.ADMIN_JWT_SECRET_PREVIOUS = ` ${adminSecretV2} , ${adminSecretV1} , ${adminSecretV2} `;
+      resetServerEnvCache();
+
+      for (const oldSession of [sessionV1, sessionV2]) {
+        const verified = await verifyAdminSessionToken(oldSession.token);
+        expect(verified?.sub).toBe(oldSession.adminId);
+        expect(verified?.aud).toBe("admin");
+        expect(verified?.role).toBe("super_admin");
+
+        const mwUsers = await middleware(
+          createAdminRequest("/users", { cookieToken: oldSession.token })
+        );
+        expect(mwUsers.status).toBe(200);
+
+        const mwLogin = await middleware(
+          createAdminRequest("/login", { cookieToken: oldSession.token })
+        );
+        expect(mwLogin.status).toBe(302);
+        expect(new URL(mwLogin.headers.get("location")!).pathname).toBe(
+          "/overview"
+        );
+
+        const meRes = await meGet(
+          createAdminRequest("/api/admin/me", {
+            cookieToken: oldSession.token,
+          }),
+          undefined
+        );
+        expect(meRes.status).toBe(200);
+        expect((await meRes.json()).data.admin.id).toBe(oldSession.adminId);
+      }
+
+      // 4. 在新主密钥 V3 下重新登录，验证新令牌由主密钥 V3 签发并通过鉴权
+      const sessionV3 = await loginAsAdmin(
+        DEMO_ADMIN_SEED.email,
+        DEMO_ADMIN_SEED.password,
+        { ip: "10.101.0.3" }
+      );
+      expect(
+        (
+          await middleware(
+            createAdminRequest("/users", { cookieToken: sessionV3.token })
+          )
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await meGet(
+            createAdminRequest("/api/admin/me", {
+              cookieToken: sessionV3.token,
+            }),
+            undefined
+          )
+        ).status
+      ).toBe(200);
+
+      // 5. 撤除 ADMIN_JWT_SECRET_PREVIOUS 后：V1/V2 旧令牌立即失效（401 / 跳回 /login），V3 新主密钥令牌仍正常通过
+      delete process.env.ADMIN_JWT_SECRET_PREVIOUS;
+      resetServerEnvCache();
+
+      for (const expiredSession of [sessionV1, sessionV2]) {
+        expect(await verifyAdminSessionToken(expiredSession.token)).toBeNull();
+
+        const meFail = await meGet(
+          createAdminRequest("/api/admin/me", {
+            cookieToken: expiredSession.token,
+          }),
+          undefined
+        );
+        expect(meFail.status).toBe(401);
+        expect((await meFail.json()).error.code).toBe("UNAUTHORIZED");
+
+        const mwFail = await middleware(
+          createAdminRequest("/users", { cookieToken: expiredSession.token })
+        );
+        expect(mwFail.status).toBe(302);
+        const failLoc = new URL(mwFail.headers.get("location")!);
+        expect(failLoc.pathname).toBe("/login");
+        expect(failLoc.searchParams.get("next")).toBe("/users");
+      }
+
+      expect((await verifyAdminSessionToken(sessionV3.token))?.sub).toBe(
+        sessionV3.adminId
+      );
+      expect(
+        (
+          await middleware(
+            createAdminRequest("/users", { cookieToken: sessionV3.token })
+          )
+        ).status
+      ).toBe(200);
+      const meV3OnlyPrimary = await meGet(
+        createAdminRequest("/api/admin/me", { cookieToken: sessionV3.token }),
+        undefined
+      );
+      expect(meV3OnlyPrimary.status).toBe(200);
+      expect((await meV3OnlyPrimary.json()).data.admin.id).toBe(
+        sessionV3.adminId
+      );
+
+      // 6. 门户 JWT_SECRET 与 JWT_SECRET_PREVIOUS 签发的令牌严禁通过管理后台验签（含极端错配同密钥场景）
+      const [demoUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, DEMO_USER_SEED.email))
+        .limit(1);
+      expect(demoUser).toBeDefined();
+
+      process.env.JWT_SECRET = portalSecretOld;
+      delete process.env.JWT_SECRET_PREVIOUS;
+      const portalPrevSigned = await signSessionToken({
+        userId: demoUser.id,
+        sessionVersion: demoUser.sessionVersion,
+      });
+
+      process.env.JWT_SECRET = portalSecretCurrent;
+      process.env.JWT_SECRET_PREVIOUS = portalSecretOld;
+      const portalCurrentSigned = await signSessionToken({
+        userId: demoUser.id,
+        sessionVersion: demoUser.sessionVersion,
+      });
+
+      // 确认两张令牌在门户侧均为有效令牌，而在管理后台侧必须被彻底拦截
+      expect(await verifySessionToken(portalPrevSigned.token)).not.toBeNull();
+      expect(
+        await verifySessionToken(portalCurrentSigned.token)
+      ).not.toBeNull();
+      expect(await verifySessionToken(sessionV3.token)).toBeNull();
+
+      for (const portalToken of [
+        portalCurrentSigned.token,
+        portalPrevSigned.token,
+      ]) {
+        expect(await verifyAdminSessionToken(portalToken)).toBeNull();
+
+        const mwBlocked = await middleware(
+          createAdminRequest("/users", { cookieToken: portalToken })
+        );
+        expect(mwBlocked.status).toBe(302);
+        expect(new URL(mwBlocked.headers.get("location")!).pathname).toBe(
+          "/login"
+        );
+
+        const meBlocked = await meGet(
+          createAdminRequest("/api/admin/me", { cookieToken: portalToken }),
+          undefined
+        );
+        expect(meBlocked.status).toBe(401);
+        expect((await meBlocked.json()).error.code).toBe("UNAUTHORIZED");
+      }
+
+      // 即使 ADMIN_JWT_SECRET_PREVIOUS 被人为误配为门户密钥，aud="admin" 与 role 双重校验仍必须拦截门户令牌
+      process.env.ADMIN_JWT_SECRET_PREVIOUS = `${portalSecretCurrent}, ${portalSecretOld}`;
+      for (const portalToken of [
+        portalCurrentSigned.token,
+        portalPrevSigned.token,
+      ]) {
+        expect(await verifyAdminSessionToken(portalToken)).toBeNull();
+        const meStillBlocked = await meGet(
+          createAdminRequest("/api/admin/me", { cookieToken: portalToken }),
+          undefined
+        );
+        expect(meStillBlocked.status).toBe(401);
+      }
+    } finally {
+      if (prevAdminJwtSecret === undefined) {
+        delete process.env.ADMIN_JWT_SECRET;
+      } else {
+        process.env.ADMIN_JWT_SECRET = prevAdminJwtSecret;
+      }
+      if (prevAdminJwtSecretPrevious === undefined) {
+        delete process.env.ADMIN_JWT_SECRET_PREVIOUS;
+      } else {
+        process.env.ADMIN_JWT_SECRET_PREVIOUS = prevAdminJwtSecretPrevious;
+      }
+      if (prevPortalJwtSecret === undefined) {
+        delete process.env.JWT_SECRET;
+      } else {
+        process.env.JWT_SECRET = prevPortalJwtSecret;
+      }
+      if (prevPortalJwtSecretPrevious === undefined) {
+        delete process.env.JWT_SECRET_PREVIOUS;
+      } else {
+        process.env.JWT_SECRET_PREVIOUS = prevPortalJwtSecretPrevious;
+      }
+      resetServerEnvCache();
+      clearMemoryCache();
     }
   });
 });
